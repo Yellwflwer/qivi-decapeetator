@@ -1,0 +1,21 @@
+[workspace]
+members = ["xtask"]
+
+[package]
+name = "qivi_decapeetator"
+version = "0.1.0"
+edition = "2021"
+authors = ["QIVI"]
+license = "GPL-3.0-or-later"
+description = "Zero-latency analog-style saturator & distortion VST3/CLAP plugin"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
