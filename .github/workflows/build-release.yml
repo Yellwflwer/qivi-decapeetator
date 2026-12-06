@@ -1,0 +1,162 @@
+name: Build & Publish Pre-Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag for GitHub Pre-release'
+        required: false
+        default: 'v0.1.0-alpha.1'
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CRATE_NAME: qivi_decapeetator
+  BUNDLE_NAME: QIVI DecaPEEtator
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Bundle VST3 & CLAP (Release)
+        shell: pwsh
+        run: cargo xtask bundle $env:CRATE_NAME --release
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          $stage = "dist_windows"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+
+          $vst3 = "target\bundled\$($env:BUNDLE_NAME).vst3"
+          $clap = "target\bundled\$($env:BUNDLE_NAME).clap"
+          if (-not (Test-Path $vst3)) { throw "Missing VST3 bundle at $vst3" }
+          if (-not (Test-Path $clap)) { throw "Missing CLAP bundle at $clap" }
+
+          Copy-Item -Recurse -Force $vst3 "$stage\"
+          Copy-Item -Force $clap "$stage\"
+          Copy-Item -Force "Install_Windows.bat" "$stage\"
+
+          Compress-Archive -Path "$stage\*" -DestinationPath "QIVI-DecaPEEtator-Windows.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QIVI-DecaPEEtator-Windows
+          path: QIVI-DecaPEEtator-Windows.zip
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Universal (Apple Silicon + Intel)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Apple Silicon (aarch64-apple-darwin)
+        run: |
+          cargo xtask bundle "$CRATE_NAME" --release --target aarch64-apple-darwin
+          rm -rf dist_arm64
+          mkdir -p dist_arm64
+          cp -R "target/bundled/${BUNDLE_NAME}.vst3" dist_arm64/
+          cp -R "target/bundled/${BUNDLE_NAME}.clap" dist_arm64/
+
+      - name: Build Intel (x86_64-apple-darwin)
+        run: |
+          cargo xtask bundle "$CRATE_NAME" --release --target x86_64-apple-darwin
+          rm -rf dist_x86_64
+          mkdir -p dist_x86_64
+          cp -R "target/bundled/${BUNDLE_NAME}.vst3" dist_x86_64/
+          cp -R "target/bundled/${BUNDLE_NAME}.clap" dist_x86_64/
+
+      - name: Merge Universal Binaries, Ad-Hoc Sign & Package ZIP
+        run: |
+          rm -rf dist_universal
+          mkdir -p dist_universal
+          cp -R "dist_arm64/${BUNDLE_NAME}.vst3" dist_universal/
+          cp -R "dist_arm64/${BUNDLE_NAME}.clap" dist_universal/
+
+          lipo -create \
+            "dist_arm64/${BUNDLE_NAME}.vst3/Contents/MacOS/${BUNDLE_NAME}" \
+            "dist_x86_64/${BUNDLE_NAME}.vst3/Contents/MacOS/${BUNDLE_NAME}" \
+            -output "dist_universal/${BUNDLE_NAME}.vst3/Contents/MacOS/${BUNDLE_NAME}"
+
+          lipo -create \
+            "dist_arm64/${BUNDLE_NAME}.clap/Contents/MacOS/${BUNDLE_NAME}" \
+            "dist_x86_64/${BUNDLE_NAME}.clap/Contents/MacOS/${BUNDLE_NAME}" \
+            -output "dist_universal/${BUNDLE_NAME}.clap/Contents/MacOS/${BUNDLE_NAME}"
+
+          echo "Verifying Universal Mach-O slices:"
+          lipo -info "dist_universal/${BUNDLE_NAME}.vst3/Contents/MacOS/${BUNDLE_NAME}"
+          lipo -info "dist_universal/${BUNDLE_NAME}.clap/Contents/MacOS/${BUNDLE_NAME}"
+
+          codesign --force --deep --sign - "dist_universal/${BUNDLE_NAME}.vst3"
+          codesign --force --deep --sign - "dist_universal/${BUNDLE_NAME}.clap"
+
+          cp Install_macOS.command dist_universal/
+          chmod +x dist_universal/Install_macOS.command
+
+          (
+            cd dist_universal
+            zip -r "../QIVI-DecaPEEtator-macOS-Universal.zip" \
+              "${BUNDLE_NAME}.vst3" \
+              "${BUNDLE_NAME}.clap" \
+              "Install_macOS.command"
+          )
+
+      - name: Upload macOS Universal artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QIVI-DecaPEEtator-macOS-Universal
+          path: QIVI-DecaPEEtator-macOS-Universal.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Pre-Release
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify release assets
+        run: ls -la release-assets
+
+      - name: Publish GitHub Pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: QIVI DecaPEEtator ${{ inputs.release_tag || github.ref_name }}
+          prerelease: true
+          generate_release_notes: true
+          files: |
+            release-assets/QIVI-DecaPEEtator-Windows.zip
+            release-assets/QIVI-DecaPEEtator-macOS-Universal.zip

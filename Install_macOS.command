@@ -1,10 +1,11 @@
 #!/bin/bash
 set -e
 
+BUNDLE_NAME="QIVI DecaPEEtator"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC_DIR="$SCRIPT_DIR"
 
-if [ ! -d "$SRC_DIR/qivi_decapeetator.vst3" ] && [ -d "$SCRIPT_DIR/target/bundled/qivi_decapeetator.vst3" ]; then
+if [ ! -d "$SRC_DIR/${BUNDLE_NAME}.vst3" ] && [ -d "$SCRIPT_DIR/target/bundled/${BUNDLE_NAME}.vst3" ]; then
     SRC_DIR="$SCRIPT_DIR/target/bundled"
 fi
 
@@ -17,30 +18,30 @@ echo "  Installing QIVI DecaPEEtator (macOS)"
 echo "============================================"
 echo ""
 
-if [ -d "$SRC_DIR/qivi_decapeetator.vst3" ]; then
+if [ -d "$SRC_DIR/${BUNDLE_NAME}.vst3" ]; then
     mkdir -p "$VST3_DEST"
     echo "[1/2] Installing VST3 to $VST3_DEST..."
-    rm -rf "$VST3_DEST/qivi_decapeetator.vst3"
-    cp -R "$SRC_DIR/qivi_decapeetator.vst3" "$VST3_DEST/"
-    xattr -cr "$VST3_DEST/qivi_decapeetator.vst3" 2>/dev/null || true
-    codesign --force --deep --sign - "$VST3_DEST/qivi_decapeetator.vst3" 2>/dev/null || true
+    rm -rf "$VST3_DEST/${BUNDLE_NAME}.vst3"
+    cp -R "$SRC_DIR/${BUNDLE_NAME}.vst3" "$VST3_DEST/"
+    xattr -cr "$VST3_DEST/${BUNDLE_NAME}.vst3" 2>/dev/null || true
+    codesign --force --deep --sign - "$VST3_DEST/${BUNDLE_NAME}.vst3" 2>/dev/null || true
     echo "      VST3 installed successfully."
     INSTALLED=1
 else
-    echo "[!] qivi_decapeetator.vst3 not found."
+    echo "[!] ${BUNDLE_NAME}.vst3 not found."
 fi
 
-if [ -d "$SRC_DIR/qivi_decapeetator.clap" ]; then
+if [ -d "$SRC_DIR/${BUNDLE_NAME}.clap" ]; then
     mkdir -p "$CLAP_DEST"
     echo "[2/2] Installing CLAP to $CLAP_DEST..."
-    rm -rf "$CLAP_DEST/qivi_decapeetator.clap"
-    cp -R "$SRC_DIR/qivi_decapeetator.clap" "$CLAP_DEST/"
-    xattr -cr "$CLAP_DEST/qivi_decapeetator.clap" 2>/dev/null || true
-    codesign --force --deep --sign - "$CLAP_DEST/qivi_decapeetator.clap" 2>/dev/null || true
+    rm -rf "$CLAP_DEST/${BUNDLE_NAME}.clap"
+    cp -R "$SRC_DIR/${BUNDLE_NAME}.clap" "$CLAP_DEST/"
+    xattr -cr "$CLAP_DEST/${BUNDLE_NAME}.clap" 2>/dev/null || true
+    codesign --force --deep --sign - "$CLAP_DEST/${BUNDLE_NAME}.clap" 2>/dev/null || true
     echo "      CLAP installed successfully."
     INSTALLED=1
 else
-    echo "[!] qivi_decapeetator.clap not found."
+    echo "[!] ${BUNDLE_NAME}.clap not found."
 fi
 
 echo ""

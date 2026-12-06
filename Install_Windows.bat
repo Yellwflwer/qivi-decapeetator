@@ -10,10 +10,11 @@ if %errorlevel% neq 0 (
     exit /b
 )
 
+set "BUNDLE_NAME=QIVI DecaPEEtator"
 set "BASE_DIR=%~dp0"
 set "SRC_DIR=%BASE_DIR%"
-if not exist "%SRC_DIR%qivi_decapeetator.vst3" (
-    if exist "%BASE_DIR%target\bundled\qivi_decapeetator.vst3" (
+if not exist "%SRC_DIR%%BUNDLE_NAME%.vst3" (
+    if exist "%BASE_DIR%target\bundled\%BUNDLE_NAME%.vst3" (
         set "SRC_DIR=%BASE_DIR%target\bundled\"
     )
 )
@@ -27,25 +28,25 @@ echo   Installing QIVI DecaPEEtator (Windows)
 echo ============================================
 echo.
 
-if exist "%SRC_DIR%qivi_decapeetator.vst3" (
+if exist "%SRC_DIR%%BUNDLE_NAME%.vst3" (
     if not exist "%VST3_DEST%" mkdir "%VST3_DEST%"
     echo [1/2] Installing VST3 to "%VST3_DEST%"...
-    if exist "%VST3_DEST%\qivi_decapeetator.vst3" rmdir /S /Q "%VST3_DEST%\qivi_decapeetator.vst3"
-    xcopy /E /I /Y "%SRC_DIR%qivi_decapeetator.vst3" "%VST3_DEST%\qivi_decapeetator.vst3" >nul
+    if exist "%VST3_DEST%\%BUNDLE_NAME%.vst3" rmdir /S /Q "%VST3_DEST%\%BUNDLE_NAME%.vst3"
+    xcopy /E /I /Y "%SRC_DIR%%BUNDLE_NAME%.vst3" "%VST3_DEST%\%BUNDLE_NAME%.vst3" >nul
     echo       VST3 installed successfully.
     set "INSTALLED=1"
 ) else (
-    echo [!] qivi_decapeetator.vst3 not found.
+    echo [!] %BUNDLE_NAME%.vst3 not found.
 )
 
-if exist "%SRC_DIR%qivi_decapeetator.clap" (
+if exist "%SRC_DIR%%BUNDLE_NAME%.clap" (
     if not exist "%CLAP_DEST%" mkdir "%CLAP_DEST%"
     echo [2/2] Installing CLAP to "%CLAP_DEST%"...
-    copy /Y "%SRC_DIR%qivi_decapeetator.clap" "%CLAP_DEST%\qivi_decapeetator.clap" >nul
+    copy /Y "%SRC_DIR%%BUNDLE_NAME%.clap" "%CLAP_DEST%\%BUNDLE_NAME%.clap" >nul
     echo       CLAP installed successfully.
     set "INSTALLED=1"
 ) else (
-    echo [!] qivi_decapeetator.clap not found.
+    echo [!] %BUNDLE_NAME%.clap not found.
 )
 
 echo.
