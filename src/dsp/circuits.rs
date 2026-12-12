@@ -16,7 +16,7 @@ const TUBE_NORM_INV: f64 = 1.0 / (1.0 - TUBE_TANH_B * TUBE_TANH_B);
 /// Console circuit asymmetric blend bias constant.
 const CONSOLE_BIAS: f64 = 0.35;
 /// Precomputed tanh(CONSOLE_BIAS) and 1 / (1 - tanh^2(CONSOLE_BIAS)).
-const CONSOLE_TANH_B: f64 = 0.336_375_544_336_332_21;
+const CONSOLE_TANH_B: f64 = 0.336_375_544_336_332_2;
 const CONSOLE_NORM_INV: f64 = 1.0 / (1.0 - CONSOLE_TANH_B * CONSOLE_TANH_B);
 
 /// Transistor exponential drive steepness.

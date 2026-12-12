@@ -1,4 +1,4 @@
-use std::f64::consts::PI;
+use std::f64::consts::{LN_10, PI};
 
 /// Anti-denormal offset for IIR filter and envelope feedback loops.
 const ANTI_DENORMAL: f64 = 1.0e-24;
@@ -11,6 +11,11 @@ const AUTO_GAIN_MAX_DB: f64 = 24.0;
 /// Silence gate threshold for Perceptual Auto-Gain (~ -60 dBFS RMS power = 1e-6).
 /// Below this input level, target makeup gain holds steady to avoid noise-floor pumping.
 const SILENCE_GATE_POWER: f64 = 1.0e-6;
+
+/// Conversion factor for `10^(db / 20) = exp(db * LN_10 / 20)`.
+const DB_TO_GAIN_LN: f64 = LN_10 * 0.05;
+/// Control-rate decimation interval (in samples) for `log10` loudness ratio tracking.
+const AUTOGAIN_CTRL_DECIMATION: u32 = 16;
 
 #[inline(always)]
 fn flush_denormal(x: f64) -> f64 {
@@ -158,6 +163,12 @@ pub struct PerceptualAutoGain {
     gain_slew_coeff: f64,
     /// Current tracked makeup gain in dB (always updated when above silence gate).
     tracked_gain_db: f64,
+    /// Cached linear gains to avoid redundant `exp()` calls when dB is unchanged.
+    last_applied_db: f64,
+    cached_applied_gain: f64,
+    last_dry_match_db: f64,
+    cached_dry_match_gain: f64,
+    ctrl_countdown: u32,
 }
 
 impl PerceptualAutoGain {
@@ -172,6 +183,11 @@ impl PerceptualAutoGain {
             rms_coeff: 0.0,
             gain_slew_coeff: 0.0,
             tracked_gain_db: 0.0,
+            last_applied_db: 0.0,
+            cached_applied_gain: 1.0,
+            last_dry_match_db: 0.0,
+            cached_dry_match_gain: 1.0,
+            ctrl_countdown: 0,
         };
         tracker.set_sample_rate(sample_rate);
         tracker
@@ -183,9 +199,9 @@ impl PerceptualAutoGain {
         self.in_k_r.set_sample_rate(sr);
         self.out_k_l.set_sample_rate(sr);
         self.out_k_r.set_sample_rate(sr);
-        // ~100 ms RMS integration window and ~80 ms smooth gain slewing
+        // ~100 ms per-sample RMS integration window, and ~80 ms control-rate gain slewing
         self.rms_coeff = (-1.0 / (0.100 * sr)).exp();
-        self.gain_slew_coeff = (-1.0 / (0.080 * sr)).exp();
+        self.gain_slew_coeff = (-(AUTOGAIN_CTRL_DECIMATION as f64) / (0.080 * sr)).exp();
     }
 
     pub fn reset(&mut self) {
@@ -196,10 +212,21 @@ impl PerceptualAutoGain {
         self.in_power = 0.0;
         self.out_power = 0.0;
         self.tracked_gain_db = 0.0;
+        self.last_applied_db = 0.0;
+        self.cached_applied_gain = 1.0;
+        self.last_dry_match_db = 0.0;
+        self.cached_dry_match_gain = 1.0;
+        self.ctrl_countdown = 0;
     }
 
     #[inline(always)]
-    fn update_gain(&mut self, in_sq: f64, out_sq: f64, auto_gain_amount: f64) -> AutoGainResult {
+    fn update_gain(
+        &mut self,
+        in_sq: f64,
+        out_sq: f64,
+        auto_gain_amount: f64,
+        need_dry_match: bool,
+    ) -> AutoGainResult {
         self.in_power = flush_denormal(
             self.rms_coeff * self.in_power + (1.0 - self.rms_coeff) * (in_sq + ANTI_DENORMAL),
         );
@@ -207,31 +234,44 @@ impl PerceptualAutoGain {
             self.rms_coeff * self.out_power + (1.0 - self.rms_coeff) * (out_sq + ANTI_DENORMAL),
         );
 
-        // Silence gate: hold tracked gain when input or output is below -60 dBFS
-        if self.in_power > SILENCE_GATE_POWER && self.out_power > SILENCE_GATE_POWER {
-            // Power ratio -> dB: 10 * log10(in_power / out_power) == 20 * log10(in_rms / out_rms)
-            let target_db =
-                (10.0 * (self.in_power / self.out_power).log10()).clamp(AUTO_GAIN_MIN_DB, AUTO_GAIN_MAX_DB);
-            self.tracked_gain_db = flush_denormal(
-                self.gain_slew_coeff * self.tracked_gain_db
-                    + (1.0 - self.gain_slew_coeff) * target_db,
-            );
+        // Decimated control-rate log10 loudness comparison (every 16 samples = ~0.33 ms at 48 kHz)
+        if self.ctrl_countdown == 0 {
+            self.ctrl_countdown = AUTOGAIN_CTRL_DECIMATION - 1;
+            // Silence gate: hold tracked gain when input or output is below -60 dBFS
+            if self.in_power > SILENCE_GATE_POWER && self.out_power > SILENCE_GATE_POWER {
+                let target_db = (10.0 * (self.in_power / self.out_power).log10())
+                    .clamp(AUTO_GAIN_MIN_DB, AUTO_GAIN_MAX_DB);
+                self.tracked_gain_db = flush_denormal(
+                    self.gain_slew_coeff * self.tracked_gain_db
+                        + (1.0 - self.gain_slew_coeff) * target_db,
+                );
+            }
+        } else {
+            self.ctrl_countdown -= 1;
         }
 
         let amt = auto_gain_amount.clamp(0.0, 1.0);
         let applied_db = self.tracked_gain_db * amt;
-        let applied_gain = 10.0_f64.powf(applied_db * 0.05);
+        if (applied_db - self.last_applied_db).abs() > 1.0e-4 {
+            self.last_applied_db = applied_db;
+            self.cached_applied_gain = (applied_db * DB_TO_GAIN_LN).exp();
+        }
 
-        // For True Delta (`wet_after_ag - gain_matched_dry`):
-        // wet_after_ag has level ratio `applied_db - tracked_gain_db` relative to dry,
-        // so scaling dry by `10^((applied_db - tracked_gain_db)/20)` matches dry to wet_after_ag.
-        // When Auto-Gain is ON (amt = 1.0), dry_match_gain == 1.0.
-        // When Auto-Gain is OFF (amt = 0.0), dry_match_gain == 10^(-tracked_gain_db/20) == out_rms / in_rms.
-        let dry_match_db = (applied_db - self.tracked_gain_db).clamp(AUTO_GAIN_MIN_DB, AUTO_GAIN_MAX_DB);
-        let dry_match_gain = 10.0_f64.powf(dry_match_db * 0.05);
+        // Skip dry_match_gain `exp()` completely when True Delta is inactive
+        let dry_match_gain = if need_dry_match {
+            let dry_match_db =
+                (applied_db - self.tracked_gain_db).clamp(AUTO_GAIN_MIN_DB, AUTO_GAIN_MAX_DB);
+            if (dry_match_db - self.last_dry_match_db).abs() > 1.0e-4 {
+                self.last_dry_match_db = dry_match_db;
+                self.cached_dry_match_gain = (dry_match_db * DB_TO_GAIN_LN).exp();
+            }
+            self.cached_dry_match_gain
+        } else {
+            1.0
+        };
 
         AutoGainResult {
-            applied_gain,
+            applied_gain: self.cached_applied_gain,
             dry_match_gain,
         }
     }
@@ -245,6 +285,7 @@ impl PerceptualAutoGain {
         wet_l: f64,
         wet_r: f64,
         auto_gain_amount: f64,
+        need_dry_match: bool,
     ) -> AutoGainResult {
         let in_kl = self.in_k_l.process(dry_l);
         let in_kr = self.in_k_r.process(dry_r);
@@ -253,21 +294,28 @@ impl PerceptualAutoGain {
 
         let in_sq = 0.5 * (in_kl * in_kl + in_kr * in_kr);
         let out_sq = 0.5 * (out_kl * out_kl + out_kr * out_kr);
-        self.update_gain(in_sq, out_sq, auto_gain_amount)
+        self.update_gain(in_sq, out_sq, auto_gain_amount, need_dry_match)
     }
 
     /// Processes a mono pair of pre-saturation dry and post-saturation wet samples.
     #[inline(always)]
-    pub fn process_mono(&mut self, dry: f64, wet: f64, auto_gain_amount: f64) -> AutoGainResult {
+    pub fn process_mono(
+        &mut self,
+        dry: f64,
+        wet: f64,
+        auto_gain_amount: f64,
+        need_dry_match: bool,
+    ) -> AutoGainResult {
         let in_k = self.in_k_l.process(dry);
         let out_k = self.out_k_l.process(wet);
-        self.update_gain(in_k * in_k, out_k * out_k, auto_gain_amount)
+        self.update_gain(in_k * in_k, out_k * out_k, auto_gain_amount, need_dry_match)
     }
 }
 
 /// Output Stage (Step 9 of the immutable DSP signal chain):
 /// - When `Delta` is OFF (`delta_amount == 0`): blends `dry` and `wet` via `Mix`, then applies `Output Trim`.
 /// - When `Delta` is ON (`delta_amount == 1`): outputs `wet - gain_matched_dry` (100% harmonics/artifacts).
+///
 /// Smoothly crossfades using `delta_amount` in `[0.0, 1.0]` for click-free toggling.
 #[inline(always)]
 pub fn compute_output_sample(
@@ -324,6 +372,16 @@ mod tests {
             assert!((l_out - l).abs() < 1.0e-14);
             assert!((r_out - r).abs() < 1.0e-14);
         }
+        // Dense pan sweep roundtrip accuracy
+        for step in 0..=100 {
+            let angle = (step as f64 / 100.0) * PI * 0.5;
+            let l = angle.cos();
+            let r = angle.sin();
+            let (m, s) = encode_ms(l, r);
+            let (l_out, r_out) = decode_ms(m, s);
+            assert!((l_out - l).abs() < 1.0e-14);
+            assert!((r_out - r).abs() < 1.0e-14);
+        }
     }
 
     #[test]
@@ -338,7 +396,7 @@ mod tests {
         };
         for i in 0..48000 {
             let x = 0.2 * (2.0 * PI * 1000.0 * (i as f64) / sr).sin();
-            last = ag.process_stereo(x, x, x * 4.0, x * 4.0, 1.0);
+            last = ag.process_stereo(x, x, x * 4.0, x * 4.0, 1.0, true);
         }
         // Applied gain should converge near 0.25 (-12 dB)
         assert!(
@@ -365,7 +423,7 @@ mod tests {
             dry_match_gain: 1.0,
         };
         for _ in 0..24000 {
-            last = ag.process_stereo(1.0e-6, 1.0e-6, 1.0e-8, 1.0e-8, 1.0);
+            last = ag.process_stereo(1.0e-6, 1.0e-6, 1.0e-8, 1.0e-8, 1.0, false);
         }
         assert!(
             (last.applied_gain - 1.0).abs() < 1.0e-6,
@@ -384,8 +442,15 @@ mod tests {
         for i in 0..48000 {
             let dry = 0.25 * (2.0 * PI * 1000.0 * (i as f64) / sr).sin();
             let wet_raw = dry * 2.0;
-            let res = ag.process_mono(dry, wet_raw, 0.0); // Auto-Gain OFF
-            let delta = compute_output_sample(dry, wet_raw * res.applied_gain, res.dry_match_gain, 1.0, 1.0, 1.0);
+            let res = ag.process_mono(dry, wet_raw, 0.0, true); // Auto-Gain OFF, Delta ON
+            let delta = compute_output_sample(
+                dry,
+                wet_raw * res.applied_gain,
+                res.dry_match_gain,
+                1.0,
+                1.0,
+                1.0,
+            );
             if i > 40000 {
                 max_delta = max_delta.max(delta.abs());
             }

@@ -1,7 +1,11 @@
-use std::f64::consts::PI;
+use std::f64::consts::{LN_10, PI};
 
 /// Anti-denormal offset for IIR filter and envelope feedback loops.
 const ANTI_DENORMAL: f64 = 1.0e-24;
+/// Conversion factor from dB to natural exponent for `A = 10^(gain_db / 40) = exp(gain_db * LN_10 / 40)`.
+const DB_TO_PEAKING_LN: f64 = LN_10 / 40.0;
+/// Control-rate decimation interval (in samples) for Silk dynamic biquad coefficient updates.
+const SILK_CTRL_DECIMATION: u32 = 8;
 
 #[inline(always)]
 fn flush_denormal(x: f64) -> f64 {
@@ -13,7 +17,7 @@ fn flush_denormal(x: f64) -> f64 {
 }
 
 /// Zero-delay feedback 1-pole filter (used for DC blocking and Tape high-end roll-off).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OnePoleFilter {
     g: f64,
     s: f64,
@@ -161,8 +165,9 @@ pub struct SilkFilter {
     z1: f64,
     z2: f64,
     last_gain_db: f64,
-    sin_w0: f64,
-    cos_w0: f64,
+    alpha: f64,
+    neg_two_cos_w0: f64,
+    ctrl_countdown: u32,
 }
 
 impl SilkFilter {
@@ -184,8 +189,9 @@ impl SilkFilter {
             z1: 0.0,
             z2: 0.0,
             last_gain_db: 0.0,
-            sin_w0: 0.0,
-            cos_w0: 1.0,
+            alpha: 0.0,
+            neg_two_cos_w0: -2.0,
+            ctrl_countdown: 0,
         };
         filter.set_sample_rate(sample_rate);
         filter
@@ -200,8 +206,8 @@ impl SilkFilter {
         self.release_coeff = (-1.0 / (0.050 * sr)).exp();
 
         let w0 = 2.0 * PI * Self::CENTER_HZ.min(0.45 * sr) / sr;
-        self.sin_w0 = w0.sin();
-        self.cos_w0 = w0.cos();
+        self.alpha = w0.sin() / (2.0 * Self::PEAKING_Q);
+        self.neg_two_cos_w0 = -2.0 * w0.cos();
 
         let gain = self.last_gain_db;
         self.last_gain_db = f64::NAN;
@@ -213,16 +219,17 @@ impl SilkFilter {
         self.env = 0.0;
         self.z1 = 0.0;
         self.z2 = 0.0;
+        self.ctrl_countdown = 0;
     }
 
     #[inline(always)]
     fn update_peaking_coeffs(&mut self, gain_db: f64) {
-        if (gain_db - self.last_gain_db).abs() < 0.01 {
+        if (gain_db - self.last_gain_db).abs() < 0.02 {
             return;
         }
         self.last_gain_db = gain_db;
 
-        if gain_db.abs() < 0.01 {
+        if gain_db.abs() < 0.02 {
             self.b0 = 1.0;
             self.b1 = 0.0;
             self.b2 = 0.0;
@@ -231,22 +238,16 @@ impl SilkFilter {
             return;
         }
 
-        let a = 10.0_f64.powf(gain_db / 40.0);
-        let alpha = self.sin_w0 / (2.0 * Self::PEAKING_Q);
+        let a = (gain_db * DB_TO_PEAKING_LN).exp();
+        let alpha_mul_a = self.alpha * a;
+        let alpha_div_a = self.alpha / a;
+        let inv_a0 = 1.0 / (1.0 + alpha_div_a);
 
-        let b0 = 1.0 + alpha * a;
-        let b1 = -2.0 * self.cos_w0;
-        let b2 = 1.0 - alpha * a;
-        let a0 = 1.0 + alpha / a;
-        let a1 = -2.0 * self.cos_w0;
-        let a2 = 1.0 - alpha / a;
-
-        let inv_a0 = 1.0 / a0;
-        self.b0 = b0 * inv_a0;
-        self.b1 = b1 * inv_a0;
-        self.b2 = b2 * inv_a0;
-        self.a1 = a1 * inv_a0;
-        self.a2 = a2 * inv_a0;
+        self.b0 = (1.0 + alpha_mul_a) * inv_a0;
+        self.b1 = self.neg_two_cos_w0 * inv_a0;
+        self.b2 = (1.0 - alpha_mul_a) * inv_a0;
+        self.a1 = self.b1;
+        self.a2 = (1.0 - alpha_div_a) * inv_a0;
     }
 
     /// Processes a single sample. `silk_amount` is the smoothed toggle `[0.0, 1.0]`,
@@ -265,27 +266,32 @@ impl SilkFilter {
 
         if silk_amount <= 1.0e-4 {
             self.update_peaking_coeffs(0.0);
-            // Keep biquad state flushed when bypassed
             self.z1 = 0.0;
             self.z2 = 0.0;
+            self.ctrl_countdown = 0;
             return x;
         }
 
-        // Link dynamic threshold & ratio to Drive + Punish intensity (0..54 dB)
-        let intensity = (total_drive_db / 54.0).clamp(0.0, 1.0);
-        // Threshold lowers from -12 dB at 0 dB drive to -30 dB at 54 dB drive
-        let threshold_db = -12.0 - 18.0 * intensity;
-        // Slope (1 - 1/ratio) scales from 0.25 (1.33:1) to 0.75 (4:1)
-        let slope = 0.25 + 0.50 * intensity;
-        // Maximum attenuation scales from 2.5 dB to 9.0 dB
-        let max_cut_db = 2.5 + 6.5 * intensity;
+        // Control-rate coefficient update (every 8 samples = ~0.17 ms at 48 kHz)
+        // avoids per-sample log10/exp while keeping dynamic EQ modulation completely smooth.
+        if self.ctrl_countdown == 0 {
+            self.ctrl_countdown = SILK_CTRL_DECIMATION - 1;
 
-        let env_db = 20.0 * (self.env + 1.0e-12).log10();
-        let over_db = (env_db - threshold_db).max(0.0);
-        let cut_db = (over_db * slope).min(max_cut_db);
-        let gain_db = -cut_db * silk_amount.clamp(0.0, 1.0);
+            // Link dynamic threshold & ratio to Drive + Punish intensity (0..54 dB)
+            let intensity = (total_drive_db * (1.0 / 54.0)).clamp(0.0, 1.0);
+            let threshold_db = -12.0 - 18.0 * intensity;
+            let slope = 0.25 + 0.50 * intensity;
+            let max_cut_db = 2.5 + 6.5 * intensity;
 
-        self.update_peaking_coeffs(gain_db);
+            let env_db = 20.0 * (self.env + 1.0e-12).log10();
+            let over_db = (env_db - threshold_db).max(0.0);
+            let cut_db = (over_db * slope).min(max_cut_db);
+            let gain_db = -cut_db * silk_amount.clamp(0.0, 1.0);
+
+            self.update_peaking_coeffs(gain_db);
+        } else {
+            self.ctrl_countdown -= 1;
+        }
 
         // Direct Form II Transposed biquad
         let y = self.b0 * x + self.z1;

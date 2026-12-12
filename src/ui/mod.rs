@@ -8,6 +8,7 @@ use nih_plug_egui::egui::{
 };
 use nih_plug_egui::{create_egui_editor, EguiState};
 use std::f32::consts::{PI, TAU};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 pub const WINDOW_WIDTH: u32 = 860;
@@ -16,24 +17,20 @@ pub const WINDOW_HEIGHT: u32 = 440;
 // ---------------------------------------------------------------------------
 // Vintage Rackmount Hardware Palette (Decapitator-inspired)
 // ---------------------------------------------------------------------------
-// Deep mahogany / walnut wood frame
 const WOOD_LIGHT: Color32 = Color32::from_rgb(0x46, 0x25, 0x17);
 const WOOD_MID: Color32 = Color32::from_rgb(0x36, 0x1B, 0x10);
 const WOOD_DARK: Color32 = Color32::from_rgb(0x22, 0x10, 0x09);
 
-// Matte charcoal / gunmetal faceplate & recessed footer
 const FACE_CENTER: Color32 = Color32::from_rgb(0x22, 0x25, 0x29);
 const FACE_MID: Color32 = Color32::from_rgb(0x1B, 0x1D, 0x20);
 const FACE_EDGE: Color32 = Color32::from_rgb(0x12, 0x13, 0x15);
 const FOOTER_TOP: Color32 = Color32::from_rgb(0x17, 0x19, 0x1B);
 const FOOTER_BOTTOM: Color32 = Color32::from_rgb(0x11, 0x13, 0x15);
 
-// Silkscreen typography & hardware lines
 const SILK_WHITE: Color32 = Color32::from_rgb(0xEA, 0xEC, 0xF0);
 const SILK_MUTED: Color32 = Color32::from_rgb(0xA6, 0xAC, 0xB6);
 const SILK_DIM: Color32 = Color32::from_rgb(0x70, 0x76, 0x80);
 
-// Vintage backlit button & LED colors
 const PUNISH_CORE: Color32 = Color32::from_rgb(0xFF, 0x72, 0x4C);
 const PUNISH_EDGE: Color32 = Color32::from_rgb(0xD4, 0x3B, 0x1F);
 const STYLE_ORANGE_CORE: Color32 = Color32::from_rgb(0xFF, 0x78, 0x52);
@@ -46,28 +43,150 @@ const LED_AMBER: Color32 = Color32::from_rgb(0xFF, 0xB8, 0x4D);
 const LED_GREEN: Color32 = Color32::from_rgb(0x4A, 0xDE, 0x80);
 const LED_RED: Color32 = Color32::from_rgb(0xFF, 0x4A, 0x5A);
 
-// Vintage VU meter ivory face & markings
 const VU_CREAM_CENTER: Color32 = Color32::from_rgb(0xF6, 0xF1, 0xE6);
 const VU_CREAM_EDGE: Color32 = Color32::from_rgb(0xD8, 0xCC, 0xB4);
 const VU_INK: Color32 = Color32::from_rgb(0x1E, 0x1C, 0x19);
 const VU_RED: Color32 = Color32::from_rgb(0xC6, 0x28, 0x24);
 
-const STYLE_BUTTONS: [(CircuitType, &str, &str); 5] = [
-    (CircuitType::Tube, "TB", "TUBE"),
-    (CircuitType::Tape, "TP", "TAPE"),
-    (CircuitType::Console, "CS", "CONS"),
-    (CircuitType::Transistor, "TR", "TRAN"),
-    (CircuitType::HardClip, "CL", "CLIP"),
+/// Static labels for the 0..10 DRIVE scale (avoids 11 `format!` allocations per frame).
+const DRIVE_SCALE_LABELS: [&str; 11] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
+
+/// Static circuit button metadata (avoids 10 `format!` allocations per frame in M/S mode).
+struct StyleButtonMeta {
+    circuit: CircuitType,
+    short: &'static str,
+    mid_label: &'static str,
+    side_label: &'static str,
+    name: &'static str,
+}
+
+const STYLE_BUTTONS: [StyleButtonMeta; 5] = [
+    StyleButtonMeta {
+        circuit: CircuitType::Tube,
+        short: "TB",
+        mid_label: "M·TB",
+        side_label: "S·TB",
+        name: "TUBE",
+    },
+    StyleButtonMeta {
+        circuit: CircuitType::Tape,
+        short: "TP",
+        mid_label: "M·TP",
+        side_label: "S·TP",
+        name: "TAPE",
+    },
+    StyleButtonMeta {
+        circuit: CircuitType::Console,
+        short: "CS",
+        mid_label: "M·CS",
+        side_label: "S·CS",
+        name: "CONS",
+    },
+    StyleButtonMeta {
+        circuit: CircuitType::Transistor,
+        short: "TR",
+        mid_label: "M·TR",
+        side_label: "S·TR",
+        name: "TRAN",
+    },
+    StyleButtonMeta {
+        circuit: CircuitType::HardClip,
+        short: "CL",
+        mid_label: "M·CL",
+        side_label: "S·CL",
+        name: "CLIP",
+    },
 ];
 
-/// GUI-only animation state for smooth analog spring-damped VU needle ballistics.
+/// Precomputed unit-circle vertices for a flat-top/point-top hex mounting nut.
+const HEX_UNIT: [(f32, f32); 6] = [
+    (0.866_025_4, 0.5),
+    (0.0, 1.0),
+    (-0.866_025_4, 0.5),
+    (-0.866_025_4, -0.5),
+    (0.0, -1.0),
+    (0.866_025_4, -0.5),
+];
+
+/// Cached static vector geometry rebuilt only when the window rect changes (zero per-frame allocs).
+struct CachedGeometry {
+    cached_rect: Rect,
+    wood_grain_strokes: Vec<(Vec<Pos2>, Color32)>,
+    vu_dark_arc: Vec<Pos2>,
+    vu_red_arc: Vec<Pos2>,
+}
+
+impl Default for CachedGeometry {
+    fn default() -> Self {
+        Self {
+            cached_rect: Rect::NOTHING,
+            wood_grain_strokes: Vec::new(),
+            vu_dark_arc: Vec::new(),
+            vu_red_arc: Vec::new(),
+        }
+    }
+}
+
+impl CachedGeometry {
+    fn ensure_up_to_date(&mut self, full_rect: Rect, panel_rect: Rect, vu_rect: Rect) {
+        if self.cached_rect == full_rect {
+            return;
+        }
+        self.cached_rect = full_rect;
+        self.wood_grain_strokes.clear();
+
+        // Cache procedural woodgrain polylines for left & right mahogany cheeks
+        let left_cheek =
+            Rect::from_min_max(full_rect.min, Pos2::new(panel_rect.min.x, full_rect.max.y));
+        let right_cheek =
+            Rect::from_min_max(Pos2::new(panel_rect.max.x, full_rect.min.y), full_rect.max);
+
+        for (side_idx, cheek) in [left_cheek, right_cheek].iter().enumerate() {
+            let seed_shift = (side_idx as f32) * 3.7;
+            for g in 0..9 {
+                let t = (g as f32 + 0.5) / 9.0;
+                let base_x = cheek.min.x + t * cheek.width();
+                let mut pts = Vec::with_capacity(18);
+                for s in 0..=17 {
+                    let fy = s as f32 / 17.0;
+                    let y = cheek.min.y + fy * cheek.height();
+                    let wave = ((fy * 5.2 + seed_shift + g as f32 * 0.9).sin() * 1.4
+                        + (fy * 11.0 + g as f32).cos() * 0.5)
+                        .clamp(-2.5, 2.5);
+                    let x = (base_x + wave).clamp(cheek.min.x + 1.0, cheek.max.x - 1.0);
+                    pts.push(Pos2::new(x, y));
+                }
+                let col = if g % 2 == 0 {
+                    Color32::from_rgba_unmultiplied(16, 6, 3, 72)
+                } else {
+                    Color32::from_rgba_unmultiplied(112, 62, 38, 36)
+                };
+                self.wood_grain_strokes.push((pts, col));
+            }
+        }
+
+        // Cache static VU scale arc polylines
+        let face_rect = vu_face_rect(vu_rect);
+        let pivot = vu_pivot(face_rect);
+        let arc_r = VU_ARC_RADIUS;
+        let zero_norm = vu_db_to_norm(0.0);
+
+        self.vu_dark_arc = build_arc_points(pivot, arc_r, vu_angle(0.0), vu_angle(zero_norm), 28);
+        self.vu_red_arc =
+            build_arc_points(pivot, arc_r + 1.2, vu_angle(zero_norm), vu_angle(1.0), 14);
+    }
+}
+
+/// GUI-only animation state, cached static geometry, and reusable scratch buffers
+/// so 60 FPS repainting stays buttery smooth with minimal heap traffic.
 struct UiAnimState {
-    /// Normalized VU needle angle position in `[0.0, 1.0]` (`0.0 = -20 VU`, `1.0 = +3 VU`).
     vu_pos: f32,
-    /// Needle angular velocity for spring-damper integration.
     vu_vel: f32,
-    /// Smoothed visual CFR bar value in dB.
     cfr_display: f32,
+    cache: CachedGeometry,
+    cfr_text_buf: String,
+    tooltip_buf: String,
+    tooltip_anchor: Option<Pos2>,
 }
 
 impl Default for UiAnimState {
@@ -76,6 +195,10 @@ impl Default for UiAnimState {
             vu_pos: 0.0,
             vu_vel: 0.0,
             cfr_display: 0.0,
+            cache: CachedGeometry::default(),
+            cfr_text_buf: String::with_capacity(16),
+            tooltip_buf: String::with_capacity(48),
+            tooltip_anchor: None,
         }
     }
 }
@@ -96,20 +219,30 @@ impl UiAnimState {
         let vu_db = (meter_db + 14.0).clamp(-20.0, 3.0);
         let target = vu_db_to_norm(vu_db);
 
-        // Classic moving-coil spring-damper physics (snappy rise, musical slight overshoot)
-        let stiffness = 170.0_f32;
-        let damping = 22.0_f32;
-        let accel = stiffness * (target - self.vu_pos) - damping * self.vu_vel;
-        self.vu_vel += accel * clamped_dt;
-        self.vu_pos = (self.vu_pos + self.vu_vel * clamped_dt).clamp(0.0, 1.02);
-        if self.vu_pos <= 0.0 && self.vu_vel < 0.0 {
-            self.vu_vel = 0.0;
+        // Frame-rate-independent sub-stepped moving-coil spring-damper physics
+        let substeps = 2;
+        let sub_dt = clamped_dt / (substeps as f32);
+        let stiffness = 175.0_f32;
+        let damping = 22.5_f32;
+        for _ in 0..substeps {
+            let accel = stiffness * (target - self.vu_pos) - damping * self.vu_vel;
+            self.vu_vel += accel * sub_dt;
+            self.vu_pos = (self.vu_pos + self.vu_vel * sub_dt).clamp(0.0, 1.02);
+            if self.vu_pos <= 0.0 && self.vu_vel < 0.0 {
+                self.vu_vel = 0.0;
+            }
         }
 
-        // Smooth visual CFR decay
+        // Frame-rate-independent exponential smoothing for the Punch (CFR) LED strip
         let target_cfr = snapshot.crest_reduction_db.clamp(0.0, 12.0);
         let alpha = 1.0 - (-12.0 * clamped_dt).exp();
         self.cfr_display += (target_cfr - self.cfr_display) * alpha;
+    }
+
+    fn set_tooltip(&mut self, anchor: Pos2, label: &str, value_display: &impl std::fmt::Display, suffix: &str) {
+        self.tooltip_buf.clear();
+        let _ = write!(&mut self.tooltip_buf, "{label}: {value_display}{suffix}");
+        self.tooltip_anchor = Some(anchor);
     }
 }
 
@@ -129,7 +262,47 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// Maps VU scale dB `[-20 .. +3]` to non-linear classic VU needle norm `[0.0 .. 1.0]`.
+// VU meter geometric constants shared between cache and painter
+const VU_ARC_RADIUS: f32 = 122.0;
+const VU_ANGLE_MIN: f32 = -PI * 0.5 - 0.68;
+const VU_ANGLE_MAX: f32 = -PI * 0.5 + 0.68;
+
+#[inline(always)]
+fn vu_face_rect(vu_rect: Rect) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(vu_rect.min.x + 10.0, vu_rect.min.y + 10.0),
+        Pos2::new(vu_rect.max.x - 10.0, vu_rect.max.y - 30.0),
+    )
+}
+
+#[inline(always)]
+fn vu_pivot(face_rect: Rect) -> Pos2 {
+    Pos2::new(face_rect.center().x, face_rect.max.y + 48.0)
+}
+
+#[inline(always)]
+fn vu_angle(norm: f32) -> f32 {
+    VU_ANGLE_MIN + norm * (VU_ANGLE_MAX - VU_ANGLE_MIN)
+}
+
+fn build_arc_points(
+    center: Pos2,
+    radius: f32,
+    start_angle: f32,
+    end_angle: f32,
+    segments: usize,
+) -> Vec<Pos2> {
+    let segs = segments.max(4);
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let t = i as f32 / segs as f32;
+        let a = start_angle + t * (end_angle - start_angle);
+        pts.push(Pos2::new(center.x + a.cos() * radius, center.y + a.sin() * radius));
+    }
+    pts
+}
+
+/// Maps VU scale dB `[-20 .. +3]` to classic non-linear VU needle norm `[0.0 .. 1.0]`.
 fn vu_db_to_norm(vu_db: f32) -> f32 {
     const POINTS: [(f32, f32); 11] = [
         (-20.0, 0.00),
@@ -183,6 +356,7 @@ pub fn create(
             let dt = egui_ctx.input(|i| i.stable_dt);
             let snapshot = metering.read_snapshot();
             anim_state.step(snapshot, dt);
+            anim_state.tooltip_anchor = None;
 
             let ms_active = params.ms_mode.value();
             let punish_active = params.punish.value();
@@ -192,7 +366,6 @@ pub fn create(
                 .show(egui_ctx, |ui| {
                     let full_rect = ui.max_rect();
 
-                    // Wood frame margins around the brushed gunmetal faceplate
                     let wood_x = 20.0;
                     let wood_y = 12.0;
                     let panel_rect = Rect::from_min_max(
@@ -208,35 +381,46 @@ pub fn create(
                         panel_rect.min,
                         Pos2::new(panel_rect.max.x, footer_rect.min.y),
                     );
+                    let vu_w = 276.0;
+                    let vu_h = 158.0;
+                    let vu_rect = Rect::from_min_size(
+                        Pos2::new(main_rect.center().x - vu_w * 0.5, main_rect.min.y + 20.0),
+                        Vec2::new(vu_w, vu_h),
+                    );
+
+                    // Rebuild cached chassis & VU arc geometry only if window size changed
+                    anim_state.cache.ensure_up_to_date(full_rect, panel_rect, vu_rect);
 
                     // 1. Chassis: Wood Frame, Brushed Gunmetal Faceplate, Recessed Footer & 4 Corner Screws
-                    draw_wood_frame(ui.painter(), full_rect, panel_rect);
+                    draw_wood_frame(ui.painter(), full_rect, panel_rect, &anim_state.cache);
                     draw_metal_faceplate(ui.painter(), main_rect, footer_rect);
                     draw_corner_screws(ui.painter(), panel_rect);
-
-                    // Deferred tooltip so hover/drag value popups always paint on top of all widgets
-                    let mut active_tooltip: Option<(Pos2, String)> = None;
 
                     // 2. Upper Row: DRIVE + PUNISH | Analog VU + Punch Strip | Title + OUTPUT + AUTO/DELTA
                     draw_upper_row(
                         ui,
                         main_rect,
+                        vu_rect,
                         &params,
                         setter,
                         anim_state,
                         punish_active,
-                        &mut active_tooltip,
                     );
 
-                    // 3. Middle-Lower Row: 4 Medium Fluted Vintage Knobs (LOW CUT, PUNCH/BODY, HIGH CUT + SILK, MIX)
-                    draw_lower_knob_row(ui, main_rect, &params, setter, &mut active_tooltip);
+                    // 3. Middle-Lower Row: 4 Medium Fluted Knobs (LOW CUT, PUNCH/BODY, HIGH CUT + SILK, MIX)
+                    draw_lower_knob_row(ui, main_rect, &params, setter, anim_state);
 
                     // 4. Bottom Recessed Footer: QIVI Logo + 5 Illuminated STYLE Buttons + M/S Toggle
                     draw_footer_strip(ui, footer_rect, &params, setter, ms_active);
 
-                    // 5. Render active hover/drag readout pill cleanly on top
-                    if let Some((anchor, text)) = active_tooltip {
-                        draw_value_tooltip(ui.painter(), anchor, &text, full_rect);
+                    // 5. Render active hover/drag value tooltip cleanly on top
+                    if let Some(anchor) = anim_state.tooltip_anchor {
+                        draw_value_tooltip(
+                            ui.painter(),
+                            anchor,
+                            &anim_state.tooltip_buf,
+                            panel_rect,
+                        );
                     }
                 });
         },
@@ -247,66 +431,39 @@ pub fn create(
 // 1. Vintage Chassis: Wood Trim, Brushed Gunmetal Faceplate & Corner Screws
 // ---------------------------------------------------------------------------
 
-fn draw_wood_frame(painter: &egui::Painter, full_rect: Rect, panel_rect: Rect) {
-    // Base mahogany vertical gradient
+fn draw_wood_frame(
+    painter: &egui::Painter,
+    full_rect: Rect,
+    panel_rect: Rect,
+    cache: &CachedGeometry,
+) {
     let mut mesh = Mesh::default();
     let mid_y = full_rect.center().y;
-    let i0 = mesh.vertices.len() as u32;
     mesh.colored_vertex(full_rect.min, WOOD_LIGHT);
     mesh.colored_vertex(Pos2::new(full_rect.max.x, full_rect.min.y), WOOD_MID);
     mesh.colored_vertex(Pos2::new(full_rect.max.x, mid_y), WOOD_LIGHT);
     mesh.colored_vertex(Pos2::new(full_rect.min.x, mid_y), WOOD_MID);
-    mesh.add_triangle(i0, i0 + 1, i0 + 2);
-    mesh.add_triangle(i0, i0 + 2, i0 + 3);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
 
-    let i1 = mesh.vertices.len() as u32;
     mesh.colored_vertex(Pos2::new(full_rect.min.x, mid_y), WOOD_MID);
     mesh.colored_vertex(Pos2::new(full_rect.max.x, mid_y), WOOD_LIGHT);
     mesh.colored_vertex(full_rect.max, WOOD_DARK);
     mesh.colored_vertex(Pos2::new(full_rect.min.x, full_rect.max.y), WOOD_DARK);
-    mesh.add_triangle(i1, i1 + 1, i1 + 2);
-    mesh.add_triangle(i1, i1 + 2, i1 + 3);
+    mesh.add_triangle(4, 5, 6);
+    mesh.add_triangle(4, 6, 7);
     painter.add(Shape::mesh(mesh));
 
-    // Procedural woodgrain streaks on left and right cheek panels
-    let left_cheek = Rect::from_min_max(
-        full_rect.min,
-        Pos2::new(panel_rect.min.x, full_rect.max.y),
-    );
-    let right_cheek = Rect::from_min_max(
-        Pos2::new(panel_rect.max.x, full_rect.min.y),
-        full_rect.max,
-    );
-
-    for (side_idx, cheek) in [left_cheek, right_cheek].iter().enumerate() {
-        let seed_shift = (side_idx as f32) * 3.7;
-        for g in 0..9 {
-            let t = (g as f32 + 0.5) / 9.0;
-            let base_x = cheek.min.x + t * cheek.width();
-            let mut pts = Vec::with_capacity(18);
-            for s in 0..=17 {
-                let fy = s as f32 / 17.0;
-                let y = cheek.min.y + fy * cheek.height();
-                let wave = ((fy * 5.2 + seed_shift + g as f32 * 0.9).sin() * 1.4
-                    + (fy * 11.0 + g as f32).cos() * 0.5)
-                    .clamp(-2.5, 2.5);
-                let x = (base_x + wave).clamp(cheek.min.x + 1.0, cheek.max.x - 1.0);
-                pts.push(Pos2::new(x, y));
-            }
-            let grain_col = if g % 2 == 0 {
-                Color32::from_rgba_unmultiplied(16, 6, 3, 72)
-            } else {
-                Color32::from_rgba_unmultiplied(112, 62, 38, 36)
-            };
-            painter.add(Shape::line(pts, stroke(1.1, grain_col)));
-        }
+    // Cached procedural mahogany woodgrain polylines
+    for (pts, col) in &cache.wood_grain_strokes {
+        painter.add(Shape::line(pts.clone(), stroke(1.1, *col)));
     }
 
     // Horizontal grain lines along top & bottom wood rails
+    let rail_h = panel_rect.min.y - full_rect.min.y;
     for (rail_idx, rail_y_start) in [full_rect.min.y, panel_rect.max.y].iter().enumerate() {
-        let h = panel_rect.min.y - full_rect.min.y;
         for g in 0..5 {
-            let y = rail_y_start + (g as f32 + 0.5) * (h / 5.0);
+            let y = rail_y_start + (g as f32 + 0.5) * (rail_h / 5.0);
             let col = if (g + rail_idx) % 2 == 0 {
                 Color32::from_rgba_unmultiplied(14, 5, 2, 70)
             } else {
@@ -319,7 +476,7 @@ fn draw_wood_frame(painter: &egui::Painter, full_rect: Rect, panel_rect: Rect) {
         }
     }
 
-    // Wood miter corner lines & inner/outer bevel highlights
+    // Outer/inner wood bevel lines
     let bevel_hi = Color32::from_rgba_unmultiplied(140, 86, 56, 75);
     let bevel_lo = Color32::from_rgba_unmultiplied(10, 4, 2, 165);
     painter.rect_stroke(
@@ -335,7 +492,6 @@ fn draw_wood_frame(painter: &egui::Painter, full_rect: Rect, panel_rect: Rect) {
         ],
         stroke(1.0, bevel_hi),
     );
-    // Inner wood lip bevel around metal faceplate
     painter.rect_stroke(
         panel_rect.expand(1.5),
         CornerRadius::same(2),
@@ -352,10 +508,8 @@ fn draw_wood_frame(painter: &egui::Painter, full_rect: Rect, panel_rect: Rect) {
 }
 
 fn draw_metal_faceplate(painter: &egui::Painter, main_rect: Rect, footer_rect: Rect) {
-    // 4-quadrant vignette mesh on upper faceplate for matte charcoal radial sheen
     let center = Pos2::new(main_rect.center().x, main_rect.min.y + main_rect.height() * 0.42);
     let mut mesh = Mesh::default();
-    let v_center = 0_u32;
     mesh.colored_vertex(center, FACE_CENTER);
     let ring = [
         (main_rect.min, FACE_EDGE),
@@ -372,19 +526,18 @@ fn draw_metal_faceplate(painter: &egui::Painter, main_rect: Rect, footer_rect: R
     }
     for i in 0..8_u32 {
         let next = if i == 7 { 1 } else { i + 2 };
-        mesh.add_triangle(v_center, i + 1, next);
+        mesh.add_triangle(0, i + 1, next);
     }
     painter.add(Shape::mesh(mesh));
 
     // Recessed darker footer panel gradient
     let mut fmesh = Mesh::default();
-    let fi = 0_u32;
     fmesh.colored_vertex(footer_rect.min, FOOTER_TOP);
     fmesh.colored_vertex(Pos2::new(footer_rect.max.x, footer_rect.min.y), FOOTER_TOP);
     fmesh.colored_vertex(footer_rect.max, FOOTER_BOTTOM);
     fmesh.colored_vertex(Pos2::new(footer_rect.min.x, footer_rect.max.y), FOOTER_BOTTOM);
-    fmesh.add_triangle(fi, fi + 1, fi + 2);
-    fmesh.add_triangle(fi, fi + 2, fi + 3);
+    fmesh.add_triangle(0, 1, 2);
+    fmesh.add_triangle(0, 2, 3);
     painter.add(Shape::mesh(fmesh));
 
     // Subtle horizontal brushed-metal micro-texture across full metal faceplate
@@ -461,13 +614,11 @@ fn draw_corner_screws(painter: &egui::Painter, panel_rect: Rect) {
 
     for (center, angle) in screws {
         let r = 6.8_f32;
-        // Countersunk dark recess
         painter.circle_filled(
             Pos2::new(center.x + 0.8, center.y + 1.2),
             r + 1.2,
             Color32::from_rgba_unmultiplied(0, 0, 0, 165),
         );
-        // Metallic screw head
         painter.circle_filled(center, r, Color32::from_rgb(86, 90, 98));
         painter.circle_filled(
             Pos2::new(center.x - 1.0, center.y - 1.0),
@@ -476,17 +627,13 @@ fn draw_corner_screws(painter: &egui::Painter, panel_rect: Rect) {
         );
         painter.circle_stroke(center, r, stroke(1.0, Color32::from_rgb(42, 45, 50)));
 
-        // Slotted groove across screw head
         let dx = angle.cos() * (r * 0.76);
         let dy = angle.sin() * (r * 0.76);
         let p0 = Pos2::new(center.x - dx, center.y - dy);
         let p1 = Pos2::new(center.x + dx, center.y + dy);
         painter.line_segment([p0, p1], stroke(2.1, Color32::from_rgb(20, 22, 25)));
         painter.line_segment(
-            [
-                Pos2::new(p0.x, p0.y + 1.0),
-                Pos2::new(p1.x, p1.y + 1.0),
-            ],
+            [Pos2::new(p0.x, p0.y + 1.0), Pos2::new(p1.x, p1.y + 1.0)],
             stroke(0.7, Color32::from_rgba_unmultiplied(215, 222, 232, 85)),
         );
     }
@@ -500,83 +647,79 @@ fn draw_corner_screws(painter: &egui::Painter, panel_rect: Rect) {
 fn draw_upper_row(
     ui: &mut egui::Ui,
     main_rect: Rect,
+    vu_rect: Rect,
     params: &QiviDecaPeetatorParams,
     setter: &ParamSetter,
-    anim_state: &UiAnimState,
+    anim_state: &mut UiAnimState,
     punish_active: bool,
-    tooltip: &mut Option<(Pos2, String)>,
 ) {
     // --- Top-Left: Large DRIVE Knob + Recessed PUNISH Button ---
-    let drive_center = Pos2::new(main_rect.min.x + 114.0, main_rect.min.y + 116.0);
-    let drive_radius = 45.0_f32;
+    let drive_center = Pos2::new(main_rect.min.x + 108.0, main_rect.min.y + 118.0);
+    let drive_radius = 44.0_f32;
+    let punish_center = Pos2::new(main_rect.min.x + 224.0, main_rect.min.y + 58.0);
 
-    // Classic crisp white silkscreen corner line connecting PUNISH to DRIVE
-    let punish_center = Pos2::new(main_rect.min.x + 220.0, main_rect.min.y + 62.0);
+    // Classic crisp white silkscreen corner leader line connecting PUNISH to DRIVE
+    // Routed cleanly outside the 0..10 scale numerals (zero text overlap)
     {
         let p = ui.painter();
-        let line_pts = vec![
-            Pos2::new(punish_center.x - 22.0, punish_center.y),
-            Pos2::new(punish_center.x - 36.0, punish_center.y),
-            Pos2::new(drive_center.x + 54.0, drive_center.y - 36.0),
-        ];
-        p.add(Shape::line(
-            line_pts,
-            stroke(1.1, Color32::from_rgba_unmultiplied(228, 232, 238, 175)),
-        ));
+        let line_col = Color32::from_rgba_unmultiplied(228, 232, 238, 175);
+        let corner = Pos2::new(punish_center.x - 36.0, punish_center.y);
+        p.line_segment([Pos2::new(punish_center.x - 22.0, punish_center.y), corner], stroke(1.1, line_col));
+        p.line_segment(
+            [corner, Pos2::new(drive_center.x + 68.0, drive_center.y - 46.0)],
+            stroke(1.1, line_col),
+        );
     }
 
-    // DRIVE numbered scale (0..10) + fluted vintage bakelite knob
     draw_drive_knob_with_scale(
         ui,
         drive_center,
         drive_radius,
+        main_rect.min.y,
         &params.drive_db,
         setter,
         punish_active,
-        tooltip,
+        anim_state,
     );
 
-    // Recessed square backlit PUNISH push-button labeled "ON"
     draw_punish_button(ui, punish_center, &params.punish, setter);
 
     // --- Top-Center: Vintage Analog VU Meter + Integrated PUNCH (CFR) Bar ---
-    let vu_w = 276.0;
-    let vu_h = 156.0;
-    let vu_rect = Rect::from_min_size(
-        Pos2::new(main_rect.center().x - vu_w * 0.5, main_rect.min.y + 22.0),
-        Vec2::new(vu_w, vu_h),
-    );
-    draw_vintage_vu_meter(ui.painter(), vu_rect, anim_state.vu_pos, anim_state.cfr_display);
+    draw_vintage_vu_meter(ui.painter(), vu_rect, anim_state);
 
     // --- Top-Right: Vintage Title + OUTPUT Knob + AUTO / DELTA Toggle Switches ---
-    let right_x0 = vu_rect.max.x + 18.0;
-    let right_x1 = main_rect.max.x - 26.0;
+    let right_x0 = vu_rect.max.x + 16.0;
+    let right_x1 = main_rect.max.x - 24.0;
     let right_cx = 0.5 * (right_x0 + right_x1);
 
-    // Bold tracked-out uppercase vintage title: "— DECAPEETATOR —"
+    // Bold tracked-out uppercase vintage title: "— DECAPEETATOR —" with measured flanking lines
     let title_y = main_rect.min.y + 38.0;
     {
         let p = ui.painter();
-        p.text(
-            Pos2::new(right_cx, title_y),
-            Align2::CENTER_CENTER,
-            "D E C A P E E T A T O R",
-            FontId::proportional(13.5),
+        let galley = p.layout_no_wrap(
+            "D E C A P E E T A T O R".to_owned(),
+            FontId::proportional(13.0),
             SILK_WHITE,
         );
-        // Flanking crisp horizontal lines
-        p.line_segment(
-            [Pos2::new(right_x0 + 2.0, title_y), Pos2::new(right_cx - 88.0, title_y)],
-            stroke(1.2, SILK_MUTED),
-        );
-        p.line_segment(
-            [Pos2::new(right_cx + 88.0, title_y), Pos2::new(right_x1 - 2.0, title_y)],
-            stroke(1.2, SILK_MUTED),
-        );
+        let half_w = galley.size().x * 0.5;
+        let text_pos = Pos2::new(right_cx - half_w, title_y - galley.size().y * 0.5);
+        p.galley(text_pos, galley, SILK_WHITE);
+
+        let gap = 7.0;
+        if right_cx - half_w - gap > right_x0 + 4.0 {
+            p.line_segment(
+                [Pos2::new(right_x0 + 2.0, title_y), Pos2::new(right_cx - half_w - gap, title_y)],
+                stroke(1.2, SILK_MUTED),
+            );
+            p.line_segment(
+                [Pos2::new(right_cx + half_w + gap, title_y), Pos2::new(right_x1 - 2.0, title_y)],
+                stroke(1.2, SILK_MUTED),
+            );
+        }
     }
 
     // Medium fluted OUTPUT knob
-    let out_center = Pos2::new(right_x0 + 54.0, main_rect.min.y + 124.0);
+    let out_center = Pos2::new(right_x0 + 54.0, main_rect.min.y + 126.0);
     draw_vintage_fluted_knob(
         ui,
         out_center,
@@ -587,12 +730,12 @@ fn draw_upper_row(
         "-24",
         "+24",
         true,
-        tooltip,
+        anim_state,
     );
 
     // Brushed-metal toggle switches for AUTO (Auto-Gain) and DELTA
-    let auto_center = Pos2::new(right_x0 + 144.0, main_rect.min.y + 122.0);
-    let delta_center = Pos2::new(right_x0 + 196.0, main_rect.min.y + 122.0);
+    let auto_center = Pos2::new(right_x0 + 144.0, main_rect.min.y + 124.0);
+    let delta_center = Pos2::new(right_x0 + 196.0, main_rect.min.y + 124.0);
     draw_metal_toggle_switch(ui, auto_center, &params.auto_gain, setter, "AUTO", LED_GREEN);
     draw_metal_toggle_switch(ui, delta_center, &params.delta, setter, "DELTA", LED_RED);
 }
@@ -606,9 +749,8 @@ fn draw_lower_knob_row(
     main_rect: Rect,
     params: &QiviDecaPeetatorParams,
     setter: &ParamSetter,
-    tooltip: &mut Option<(Pos2, String)>,
+    anim_state: &mut UiAnimState,
 ) {
-    // Subtle vintage horizontal divider rule above lower knob row
     let div_y = main_rect.min.y + 200.0;
     ui.painter().line_segment(
         [
@@ -619,8 +761,8 @@ fn draw_lower_knob_row(
     );
 
     let knob_y = main_rect.min.y + 276.0;
-    let left_margin = main_rect.min.x + 114.0;
-    let right_margin = main_rect.max.x - 114.0;
+    let left_margin = main_rect.min.x + 108.0;
+    let right_margin = main_rect.max.x - 108.0;
     let spacing = (right_margin - left_margin) / 3.0;
 
     let x_low_cut = left_margin;
@@ -639,10 +781,10 @@ fn draw_lower_knob_row(
         "20",
         "500",
         false,
-        tooltip,
+        anim_state,
     );
 
-    // 2. PUNCH / BODY (Transient / Body Balance with center detent dot)
+    // 2. PUNCH / BODY (Transient / Body Balance with 12 o'clock center detent dot)
     draw_vintage_fluted_knob(
         ui,
         Pos2::new(x_punch_body, knob_y),
@@ -653,20 +795,20 @@ fn draw_lower_knob_row(
         "PUNCH",
         "BODY",
         true,
-        tooltip,
+        anim_state,
     );
 
-    // 3. HIGH CUT (LPF) + SILK metal toggle mounted to its upper-right
+    // 3. HIGH CUT (LPF) + SILK metal toggle centered in gap to its upper-right
     let high_cut_center = Pos2::new(x_high_cut, knob_y);
-    let silk_center = Pos2::new(x_high_cut + 72.0, knob_y - 28.0);
-    // Crisp white silkscreen leader line connecting SILK toggle to HIGH CUT
-    ui.painter().add(Shape::line(
-        vec![
-            Pos2::new(high_cut_center.x + 36.0, high_cut_center.y - 28.0),
-            Pos2::new(silk_center.x - 16.0, silk_center.y),
+    let silk_center = Pos2::new(x_high_cut + 88.0, knob_y - 24.0);
+    // Clean non-overlapping silkscreen leader line connecting SILK toggle to HIGH CUT
+    ui.painter().line_segment(
+        [
+            Pos2::new(high_cut_center.x + 41.0, high_cut_center.y - 24.0),
+            Pos2::new(silk_center.x - 18.0, silk_center.y),
         ],
         stroke(1.0, Color32::from_rgba_unmultiplied(210, 216, 224, 140)),
-    ));
+    );
 
     draw_vintage_fluted_knob(
         ui,
@@ -678,7 +820,7 @@ fn draw_lower_knob_row(
         "1K",
         "20K",
         false,
-        tooltip,
+        anim_state,
     );
     draw_metal_toggle_switch(ui, silk_center, &params.silk, setter, "SILK", LED_AMBER);
 
@@ -693,7 +835,7 @@ fn draw_lower_knob_row(
         "DRY",
         "WET",
         false,
-        tooltip,
+        anim_state,
     );
 }
 
@@ -713,7 +855,7 @@ fn draw_footer_strip(
     // Left: Bold clean QIVI brand logo
     {
         let p = ui.painter();
-        let logo_x = footer_rect.min.x + 42.0;
+        let logo_x = footer_rect.min.x + 44.0;
         p.text(
             Pos2::new(logo_x, footer_rect.center().y - 5.0),
             Align2::LEFT_CENTER,
@@ -733,11 +875,10 @@ fn draw_footer_strip(
     // Center-Right: 5 Recessed Square Backlit STYLE Push-Buttons connected by horizontal white lines
     let btn_w = 42.0_f32;
     let btn_h = 36.0_f32;
-    let btn_gap = 24.0_f32;
-    let start_x = footer_rect.min.x + 216.0;
+    let btn_gap = 26.0_f32;
+    let start_x = footer_rect.min.x + 228.0;
     let line_y = cy;
 
-    // Draw horizontal white connecting lines between buttons and trailing "——— STYLE"
     {
         let p = ui.painter();
         let line_col = Color32::from_rgba_unmultiplied(226, 230, 236, 175);
@@ -747,7 +888,7 @@ fn draw_footer_strip(
             p.line_segment([Pos2::new(x0, line_y), Pos2::new(x1, line_y)], stroke(1.1, line_col));
         }
         let last_right = start_x + 4.0 * (btn_w + btn_gap) + btn_w + 3.0;
-        let style_line_end = last_right + 34.0;
+        let style_line_end = last_right + 32.0;
         p.line_segment(
             [Pos2::new(last_right, line_y), Pos2::new(style_line_end, line_y)],
             stroke(1.1, line_col),
@@ -760,9 +901,9 @@ fn draw_footer_strip(
             SILK_WHITE,
         );
 
-        // When M/S Mode is active, display compact MID/SIDE color key to the left of the 5 buttons
+        // Compact MID/SIDE color key when M/S Mode is active
         if ms_active {
-            let key_x = start_x - 36.0;
+            let key_x = start_x - 38.0;
             p.circle_filled(Pos2::new(key_x, cy - 8.0), 2.8, MID_RED_CORE);
             p.text(
                 Pos2::new(key_x + 6.0, cy - 8.0),
@@ -782,16 +923,13 @@ fn draw_footer_strip(
         }
     }
 
-    // 5 Illuminated Style Buttons (split into Mid/Side halves when M/S is ON)
-    for (idx, &(circuit, short_badge, name)) in STYLE_BUTTONS.iter().enumerate() {
+    for (idx, meta) in STYLE_BUTTONS.iter().enumerate() {
         let bx = start_x + (idx as f32) * (btn_w + btn_gap);
         let btn_rect = Rect::from_min_size(Pos2::new(bx, cy - btn_h * 0.5), Vec2::new(btn_w, btn_h));
         draw_style_button(
             ui,
             btn_rect,
-            circuit,
-            short_badge,
-            name,
+            meta,
             &params.circuit,
             &params.side_circuit,
             setter,
@@ -799,8 +937,8 @@ fn draw_footer_strip(
         );
     }
 
-    // Vintage metal M/S toggle switch to the right of "STYLE"
-    let ms_center = Pos2::new(footer_rect.max.x - 62.0, footer_rect.center().y + 4.0);
+    // Vintage metal M/S toggle switch balanced symmetrically to the right of STYLE
+    let ms_center = Pos2::new(footer_rect.max.x - 68.0, footer_rect.center().y + 3.0);
     draw_metal_toggle_switch(ui, ms_center, &params.ms_mode, setter, "M/S", SIDE_CYAN_CORE);
 }
 
@@ -808,14 +946,16 @@ fn draw_footer_strip(
 // Custom Procedural Hardware Widgets
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn draw_drive_knob_with_scale<P: Param>(
     ui: &mut egui::Ui,
     center: Pos2,
     radius: f32,
+    main_top_y: f32,
     param: &P,
     setter: &ParamSetter,
     punish_active: bool,
-    tooltip: &mut Option<(Pos2, String)>,
+    anim_state: &mut UiAnimState,
 ) {
     let hit_rect = Rect::from_center_size(center, Vec2::splat((radius + 14.0) * 2.0));
     let response = handle_knob_interaction(ui, hit_rect, param, setter);
@@ -826,15 +966,15 @@ fn draw_drive_knob_with_scale<P: Param>(
     let start_angle = 0.75 * PI;
     let sweep = 1.5 * PI;
 
-    // Arched numbered vintage scale (0..10) + minor ticks
     for step in 0..=20 {
         let t = step as f32 / 20.0;
         let angle = start_angle + t * sweep;
         let is_major = step % 2 == 0;
+        let (sin_a, cos_a) = angle.sin_cos();
         let r0 = radius + 6.0;
         let r1 = radius + if is_major { 11.5 } else { 8.5 };
-        let p0 = Pos2::new(center.x + angle.cos() * r0, center.y + angle.sin() * r0);
-        let p1 = Pos2::new(center.x + angle.cos() * r1, center.y + angle.sin() * r1);
+        let p0 = Pos2::new(center.x + cos_a * r0, center.y + sin_a * r0);
+        let p1 = Pos2::new(center.x + cos_a * r1, center.y + sin_a * r1);
         let tick_col = if punish_active && t >= 0.7 {
             PUNISH_CORE
         } else if is_major {
@@ -847,11 +987,11 @@ fn draw_drive_knob_with_scale<P: Param>(
         if is_major {
             let num = step / 2;
             let nr = radius + 21.0;
-            let np = Pos2::new(center.x + angle.cos() * nr, center.y + angle.sin() * nr);
+            let np = Pos2::new(center.x + cos_a * nr, center.y + sin_a * nr);
             painter.text(
                 np,
                 Align2::CENTER_CENTER,
-                format!("{num}"),
+                DRIVE_SCALE_LABELS[num],
                 FontId::proportional(10.0),
                 if punish_active && num >= 8 {
                     PUNISH_CORE
@@ -862,7 +1002,6 @@ fn draw_drive_knob_with_scale<P: Param>(
         }
     }
 
-    // Draw fluted black bakelite knob cap
     let value_angle = start_angle + norm * sweep;
     draw_bakelite_fluted_cap(
         painter,
@@ -874,9 +1013,8 @@ fn draw_drive_knob_with_scale<P: Param>(
         true,
     );
 
-    // Label below DRIVE knob
     painter.text(
-        Pos2::new(center.x, center.y + radius + 28.0),
+        Pos2::new(center.x, center.y + radius + 27.0),
         Align2::CENTER_CENTER,
         "DRIVE",
         FontId::proportional(13.0),
@@ -884,11 +1022,9 @@ fn draw_drive_knob_with_scale<P: Param>(
     );
 
     if response.hovered() || response.dragged() {
-        let extra = if punish_active { " (+18 dB)" } else { "" };
-        *tooltip = Some((
-            Pos2::new(center.x, center.y - radius - 26.0),
-            format!("DRIVE: {}{}", param, extra),
-        ));
+        let suffix = if punish_active { " (+18 dB)" } else { "" };
+        // Place cleanly above the "5" numeral so scale digits are never obscured
+        anim_state.set_tooltip(Pos2::new(center.x, main_top_y + 18.0), "DRIVE", param, suffix);
     }
 }
 
@@ -903,7 +1039,7 @@ fn draw_vintage_fluted_knob<P: Param>(
     min_label: &str,
     max_label: &str,
     center_detent: bool,
-    tooltip: &mut Option<(Pos2, String)>,
+    anim_state: &mut UiAnimState,
 ) {
     let hit_rect = Rect::from_center_size(center, Vec2::splat((radius + 10.0) * 2.0));
     let response = handle_knob_interaction(ui, hit_rect, param, setter);
@@ -914,13 +1050,13 @@ fn draw_vintage_fluted_knob<P: Param>(
     let start_angle = 0.75 * PI;
     let sweep = 1.5 * PI;
 
-    // White perimeter tick dots around knob
     let dot_count = 10;
     for i in 0..=dot_count {
         let t = i as f32 / dot_count as f32;
         let angle = start_angle + t * sweep;
+        let (sin_a, cos_a) = angle.sin_cos();
         let r = radius + 8.5;
-        let pos = Pos2::new(center.x + angle.cos() * r, center.y + angle.sin() * r);
+        let pos = Pos2::new(center.x + cos_a * r, center.y + sin_a * r);
         let is_center = center_detent && i == dot_count / 2;
         let dot_r = if is_center {
             2.3
@@ -933,7 +1069,6 @@ fn draw_vintage_fluted_knob<P: Param>(
         painter.circle_filled(pos, dot_r, col);
     }
 
-    // Fluted black bakelite cap
     let value_angle = start_angle + norm * sweep;
     draw_bakelite_fluted_cap(
         painter,
@@ -945,7 +1080,6 @@ fn draw_vintage_fluted_knob<P: Param>(
         false,
     );
 
-    // Clean uppercase label above knob
     painter.text(
         Pos2::new(center.x, center.y - radius - 20.0),
         Align2::CENTER_CENTER,
@@ -954,7 +1088,6 @@ fn draw_vintage_fluted_knob<P: Param>(
         SILK_WHITE,
     );
 
-    // Min / Max range labels underneath
     let bottom_y = center.y + radius + 16.0;
     painter.text(
         Pos2::new(center.x - radius * 0.92, bottom_y),
@@ -972,10 +1105,12 @@ fn draw_vintage_fluted_knob<P: Param>(
     );
 
     if response.hovered() || response.dragged() {
-        *tooltip = Some((
-            Pos2::new(center.x, center.y - radius - 36.0),
-            format!("{label}: {param}"),
-        ));
+        anim_state.set_tooltip(
+            Pos2::new(center.x, center.y - radius - 38.0),
+            label,
+            param,
+            "",
+        );
     }
 }
 
@@ -990,7 +1125,7 @@ fn draw_bakelite_fluted_cap(
     highlighted: bool,
     is_large: bool,
 ) {
-    // 1. Soft directional drop shadow cast onto faceplate
+    // 1. Directional drop shadow cast onto faceplate
     painter.circle_filled(
         Pos2::new(center.x + 2.5, center.y + 4.5),
         radius + 1.5,
@@ -1003,24 +1138,27 @@ fn draw_bakelite_fluted_cap(
     );
 
     // 2. Scalloped / fluted outer bakelite skirt rendered via shaded triangle-fan Mesh
-    let segments = flutes * 12;
+    let segments = flutes * 10;
     let flute_amp = radius * 0.068;
     let base_r = radius - flute_amp;
+    let inv_segs = 1.0 / (segments as f32);
 
     let mut mesh = Mesh::default();
+    mesh.vertices.reserve(segments + 1);
+    mesh.indices.reserve(segments * 3);
     mesh.colored_vertex(center, Color32::from_rgb(38, 40, 44));
     let mut outline = Vec::with_capacity(segments);
 
     for i in 0..segments {
-        let theta = value_angle + (i as f32 / segments as f32) * TAU;
-        // Scalloped wave creates concave finger flutes around perimeter
-        let wave = ((i as f32 / segments as f32) * (flutes as f32) * TAU).cos();
+        let frac = (i as f32) * inv_segs;
+        let theta = value_angle + frac * TAU;
+        let (sin_t, cos_t) = theta.sin_cos();
+        let wave = (frac * (flutes as f32) * TAU).cos();
         let r = base_r + flute_amp * wave;
-        let pt = Pos2::new(center.x + theta.cos() * r, center.y + theta.sin() * r);
+        let pt = Pos2::new(center.x + cos_t * r, center.y + sin_t * r);
         outline.push(pt);
 
-        // Directional top-left specular shading on each flute ridge
-        let light = ((-theta.cos() - theta.sin()) * 0.35 + 0.5).clamp(0.0, 1.0);
+        let light = ((-cos_t - sin_t) * 0.35 + 0.5).clamp(0.0, 1.0);
         let ridge = (wave * 0.5 + 0.5).clamp(0.0, 1.0);
         let lum = (16.0 + light * 24.0 + ridge * 16.0) as u8;
         mesh.colored_vertex(pt, Color32::from_rgb(lum, lum + 1, lum + 3));
@@ -1033,9 +1171,8 @@ fn draw_bakelite_fluted_cap(
     }
     painter.add(Shape::mesh(mesh));
 
-    // Crisp rim outline
     let rim_col = if highlighted {
-        Color32::from_rgb(122, 128, 138)
+        Color32::from_rgb(130, 136, 146)
     } else {
         Color32::from_rgb(56, 60, 66)
     };
@@ -1051,7 +1188,6 @@ fn draw_bakelite_fluted_cap(
     painter.circle_filled(center, inner_r, Color32::from_rgb(24, 26, 29));
     painter.circle_stroke(center, inner_r, stroke(1.2, Color32::from_rgb(66, 70, 78)));
 
-    // Subtle brushed inner glossy dome highlight (top-left)
     painter.circle_filled(
         Pos2::new(center.x - inner_r * 0.14, center.y - inner_r * 0.14),
         inner_r * 0.68,
@@ -1059,14 +1195,9 @@ fn draw_bakelite_fluted_cap(
     );
 
     // 4. Crisp vintage white pointer line
-    let p_start = Pos2::new(
-        center.x + value_angle.cos() * (inner_r * 0.20),
-        center.y + value_angle.sin() * (inner_r * 0.20),
-    );
-    let p_end = Pos2::new(
-        center.x + value_angle.cos() * (radius * 0.90),
-        center.y + value_angle.sin() * (radius * 0.90),
-    );
+    let (sin_v, cos_v) = value_angle.sin_cos();
+    let p_start = Pos2::new(center.x + cos_v * (inner_r * 0.20), center.y + sin_v * (inner_r * 0.20));
+    let p_end = Pos2::new(center.x + cos_v * (radius * 0.90), center.y + sin_v * (radius * 0.90));
     let ptr_w = if is_large { 3.2 } else { 2.4 };
     painter.line_segment(
         [
@@ -1086,14 +1217,12 @@ fn handle_knob_interaction<P: Param>(
 ) -> egui::Response {
     let response = ui.allocate_rect(hit_rect, Sense::click_and_drag());
 
-    // Double-click resets to default
     if response.double_clicked() {
         setter.begin_set_parameter(param);
         setter.set_parameter_normalized(param, param.default_normalized_value());
         setter.end_set_parameter(param);
     }
 
-    // Vertical drag with Shift or Ctrl fine control
     if response.drag_started() {
         setter.begin_set_parameter(param);
     }
@@ -1110,7 +1239,6 @@ fn handle_knob_interaction<P: Param>(
         setter.end_set_parameter(param);
     }
 
-    // Mouse wheel scroll while hovering
     if response.hovered() {
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.0 {
@@ -1145,7 +1273,6 @@ fn draw_punish_button(
 
     let painter = ui.painter();
 
-    // Label above button
     painter.text(
         Pos2::new(center.x, bezel_rect.min.y - 11.0),
         Align2::CENTER_CENTER,
@@ -1154,7 +1281,6 @@ fn draw_punish_button(
         if active { PUNISH_CORE } else { SILK_WHITE },
     );
 
-    // Warm outer incandescent bloom when ON
     if active {
         for layer in 0..4 {
             let expand = 3.0 + (layer as f32) * 3.5;
@@ -1167,7 +1293,6 @@ fn draw_punish_button(
         }
     }
 
-    // Dark recessed housing bezel
     painter.rect_filled(bezel_rect, CornerRadius::same(4), Color32::from_rgb(10, 11, 13));
     painter.rect_stroke(
         bezel_rect,
@@ -1177,7 +1302,6 @@ fn draw_punish_button(
     );
 
     if active {
-        // Glowing vintage red-orange backlit cap (#FF6E4A core -> #D43B1F edges)
         painter.rect_filled(cap_rect, CornerRadius::same(3), PUNISH_EDGE);
         painter.rect_filled(cap_rect.shrink(3.5), CornerRadius::same(2), PUNISH_CORE);
         painter.rect_filled(
@@ -1192,7 +1316,6 @@ fn draw_punish_button(
             StrokeKind::Inside,
         );
     } else {
-        // Matte grey vintage cap (#5A5D61)
         let cap_col = if response.hovered() {
             Color32::from_rgb(0x66, 0x6A, 0x70)
         } else {
@@ -1243,7 +1366,6 @@ fn draw_metal_toggle_switch(
 
     let painter = ui.painter();
 
-    // Label above switch
     painter.text(
         Pos2::new(center.x, center.y - 24.0),
         Align2::CENTER_CENTER,
@@ -1252,7 +1374,6 @@ fn draw_metal_toggle_switch(
         if active { SILK_WHITE } else { SILK_MUTED },
     );
 
-    // Tiny recessed indicator LED above hex nut
     let led_pos = Pos2::new(center.x, center.y - 14.0);
     painter.circle_filled(led_pos, 3.6, Color32::from_rgb(10, 11, 13));
     if active {
@@ -1271,23 +1392,19 @@ fn draw_metal_toggle_switch(
         painter.circle_filled(led_pos, 2.3, Color32::from_rgb(44, 48, 54));
     }
 
-    // Mounting center slightly below LED
     let nut_center = Pos2::new(center.x, center.y + 4.0);
 
-    // Drop shadow beneath hex nut
     painter.circle_filled(
         Pos2::new(nut_center.x + 1.0, nut_center.y + 2.0),
         10.5,
         Color32::from_rgba_unmultiplied(0, 0, 0, 145),
     );
 
-    // Hex mounting nut (6 vertices)
     let nut_r = 9.5_f32;
-    let mut hex_pts = Vec::with_capacity(6);
-    for i in 0..6 {
-        let a = (i as f32) * (PI / 3.0) + PI / 6.0;
-        hex_pts.push(Pos2::new(nut_center.x + a.cos() * nut_r, nut_center.y + a.sin() * nut_r));
-    }
+    let hex_pts: Vec<Pos2> = HEX_UNIT
+        .iter()
+        .map(|&(ux, uy)| Pos2::new(nut_center.x + ux * nut_r, nut_center.y + uy * nut_r))
+        .collect();
     let nut_fill = if response.hovered() {
         Color32::from_rgb(144, 150, 158)
     } else {
@@ -1299,16 +1416,13 @@ fn draw_metal_toggle_switch(
         stroke(1.0, Color32::from_rgb(56, 60, 66)),
     ));
 
-    // Threaded inner collar / bushing
     painter.circle_filled(nut_center, 5.8, Color32::from_rgb(58, 62, 68));
     painter.circle_stroke(nut_center, 5.8, stroke(1.0, Color32::from_rgb(172, 178, 186)));
     painter.circle_filled(nut_center, 3.6, Color32::from_rgb(18, 20, 23));
 
-    // Angled brushed-silver toggle bat (UP when ON, DOWN when OFF)
     let bat_dir = if active { -1.0_f32 } else { 1.0_f32 };
     let tip = Pos2::new(nut_center.x, nut_center.y + bat_dir * 13.5);
 
-    // Cast shadow of toggle bat
     painter.line_segment(
         [
             Pos2::new(nut_center.x + 2.0, nut_center.y + 2.0),
@@ -1316,7 +1430,6 @@ fn draw_metal_toggle_switch(
         ],
         stroke(5.0, Color32::from_rgba_unmultiplied(0, 0, 0, 120)),
     );
-    // Metallic tapered bat shaft
     painter.line_segment([nut_center, tip], stroke(4.6, Color32::from_rgb(138, 144, 152)));
     painter.line_segment(
         [
@@ -1325,7 +1438,6 @@ fn draw_metal_toggle_switch(
         ],
         stroke(1.8, Color32::from_rgb(220, 226, 234)),
     );
-    // Rounded chrome bat tip
     painter.circle_filled(tip, 3.6, Color32::from_rgb(188, 194, 202));
     painter.circle_filled(
         Pos2::new(tip.x - 1.0, tip.y - 1.0),
@@ -1337,12 +1449,10 @@ fn draw_metal_toggle_switch(
 
 /// Glossy black recessed vintage analog VU meter (`ATTITUDE`) with warm cream backlit face,
 /// spring-damped black needle, and integrated bottom inner rim PUNCH (Crest Factor Reduction) bar.
-fn draw_vintage_vu_meter(
-    painter: &egui::Painter,
-    rect: Rect,
-    needle_norm: f32,
-    cfr_db: f32,
-) {
+fn draw_vintage_vu_meter(painter: &egui::Painter, rect: Rect, anim_state: &mut UiAnimState) {
+    let needle_norm = anim_state.vu_pos;
+    let cfr_db = anim_state.cfr_display;
+
     // 1. Outer recessed drop shadow + glossy black bezel
     painter.rect_filled(
         rect.expand(2.0),
@@ -1357,26 +1467,33 @@ fn draw_vintage_vu_meter(
         StrokeKind::Inside,
     );
 
-    // 2. Warm cream/ivory VU window face (above the integrated bottom Punch strip)
-    let cfr_strip_h = 20.0;
-    let face_rect = Rect::from_min_max(
-        Pos2::new(rect.min.x + 10.0, rect.min.y + 10.0),
-        Pos2::new(rect.max.x - 10.0, rect.max.y - cfr_strip_h - 10.0),
-    );
+    // 2. Warm cream/ivory VU window face
+    let face_rect = vu_face_rect(rect);
 
-    // Warm backlit vignette mesh (#F6F1E6 center -> #D8CCB4 corners)
     let fc = Pos2::new(face_rect.center().x, face_rect.min.y + face_rect.height() * 0.52);
     let mut mesh = Mesh::default();
     mesh.colored_vertex(fc, VU_CREAM_CENTER);
     let ring = [
         (face_rect.min, VU_CREAM_EDGE),
-        (Pos2::new(fc.x, face_rect.min.y), lerp_color(VU_CREAM_CENTER, VU_CREAM_EDGE, 0.45)),
+        (
+            Pos2::new(fc.x, face_rect.min.y),
+            lerp_color(VU_CREAM_CENTER, VU_CREAM_EDGE, 0.45),
+        ),
         (Pos2::new(face_rect.max.x, face_rect.min.y), VU_CREAM_EDGE),
-        (Pos2::new(face_rect.max.x, fc.y), lerp_color(VU_CREAM_CENTER, VU_CREAM_EDGE, 0.55)),
+        (
+            Pos2::new(face_rect.max.x, fc.y),
+            lerp_color(VU_CREAM_CENTER, VU_CREAM_EDGE, 0.55),
+        ),
         (face_rect.max, VU_CREAM_EDGE),
-        (Pos2::new(fc.x, face_rect.max.y), lerp_color(VU_CREAM_CENTER, VU_CREAM_EDGE, 0.35)),
+        (
+            Pos2::new(fc.x, face_rect.max.y),
+            lerp_color(VU_CREAM_CENTER, VU_CREAM_EDGE, 0.35),
+        ),
         (Pos2::new(face_rect.min.x, face_rect.max.y), VU_CREAM_EDGE),
-        (Pos2::new(face_rect.min.x, fc.y), lerp_color(VU_CREAM_CENTER, VU_CREAM_EDGE, 0.55)),
+        (
+            Pos2::new(face_rect.min.x, fc.y),
+            lerp_color(VU_CREAM_CENTER, VU_CREAM_EDGE, 0.55),
+        ),
     ];
     for (p, c) in ring {
         mesh.colored_vertex(p, c);
@@ -1396,38 +1513,20 @@ fn draw_vintage_vu_meter(
         stroke(3.0, Color32::from_rgba_unmultiplied(0, 0, 0, 58)),
     );
 
-    // 3. Arched Vintage VU Scale
-    let pivot = Pos2::new(face_rect.center().x, face_rect.max.y + 44.0);
-    let arc_r = 114.0_f32;
-    let angle_min = -PI * 0.5 - 0.72; // Leftmost (-20 VU)
-    let angle_max = -PI * 0.5 + 0.72; // Rightmost (+3 VU)
-    let angle_for = |norm: f32| angle_min + norm * (angle_max - angle_min);
+    // 3. Arched Vintage VU Scale (using cached arc polylines)
+    let pivot = vu_pivot(face_rect);
+    let arc_r = VU_ARC_RADIUS;
 
-    let zero_norm = vu_db_to_norm(0.0);
-
-    // Dark charcoal arc from -20 to 0 VU
-    draw_arc_line(
-        painter,
-        pivot,
-        arc_r,
-        angle_for(0.0),
-        angle_for(zero_norm),
+    painter.add(Shape::line(
+        anim_state.cache.vu_dark_arc.clone(),
         stroke(1.4, VU_INK),
-        28,
-    );
-    // Bold vintage red overload arc from 0 to +3 VU
-    draw_arc_line(
-        painter,
-        pivot,
-        arc_r + 1.2,
-        angle_for(zero_norm),
-        angle_for(1.0),
+    ));
+    painter.add(Shape::line(
+        anim_state.cache.vu_red_arc.clone(),
         stroke(3.6, VU_RED),
-        14,
-    );
+    ));
 
-    // Numbered ticks: -20, -10, -7, -5, -3, -2, -1, 0, +1, +2, +3
-    let ticks: [(f32, &str, bool); 11] = [
+    const TICKS: [(f32, &str, bool); 11] = [
         (-20.0, "-20", false),
         (-10.0, "10", false),
         (-7.0, "7", false),
@@ -1441,27 +1540,27 @@ fn draw_vintage_vu_meter(
         (3.0, "+3", true),
     ];
 
-    for (db, text, is_red) in ticks {
-        let a = angle_for(vu_db_to_norm(db));
+    for (db, text, is_red) in TICKS {
+        let a = vu_angle(vu_db_to_norm(db));
+        let (sin_a, cos_a) = a.sin_cos();
         let col = if is_red { VU_RED } else { VU_INK };
-        let p0 = Pos2::new(pivot.x + a.cos() * (arc_r - 4.0), pivot.y + a.sin() * (arc_r - 4.0));
-        let p1 = Pos2::new(pivot.x + a.cos() * (arc_r + 6.0), pivot.y + a.sin() * (arc_r + 6.0));
+        let p0 = Pos2::new(pivot.x + cos_a * (arc_r - 4.0), pivot.y + sin_a * (arc_r - 4.0));
+        let p1 = Pos2::new(pivot.x + cos_a * (arc_r + 6.0), pivot.y + sin_a * (arc_r + 6.0));
         painter.line_segment([p0, p1], stroke(1.3, col));
 
-        let tp = Pos2::new(pivot.x + a.cos() * (arc_r + 16.0), pivot.y + a.sin() * (arc_r + 16.0));
+        let tp = Pos2::new(pivot.x + cos_a * (arc_r + 15.5), pivot.y + sin_a * (arc_r + 15.5));
         painter.text(tp, Align2::CENTER_CENTER, text, FontId::proportional(9.5), col);
     }
 
-    // Centered vintage "ATTITUDE" label on cream face
     painter.text(
-        Pos2::new(face_rect.center().x, face_rect.min.y + 62.0),
+        Pos2::new(face_rect.center().x, face_rect.min.y + 68.0),
         Align2::CENTER_CENTER,
         "ATTITUDE",
         FontId::proportional(13.0),
         VU_INK,
     );
     painter.text(
-        Pos2::new(face_rect.center().x, face_rect.min.y + 77.0),
+        Pos2::new(face_rect.center().x, face_rect.min.y + 83.0),
         Align2::CENTER_CENTER,
         "VU",
         FontId::proportional(9.0),
@@ -1470,14 +1569,11 @@ fn draw_vintage_vu_meter(
 
     // 4. Spring-damped pivoting black needle (clipped cleanly inside VU face)
     let clipped_painter = painter.with_clip_rect(face_rect);
-    let needle_angle = angle_for(needle_norm.clamp(0.0, 1.02));
+    let needle_angle = vu_angle(needle_norm.clamp(0.0, 1.02));
+    let (sin_n, cos_n) = needle_angle.sin_cos();
     let needle_len = arc_r + 11.0;
-    let needle_tip = Pos2::new(
-        pivot.x + needle_angle.cos() * needle_len,
-        pivot.y + needle_angle.sin() * needle_len,
-    );
+    let needle_tip = Pos2::new(pivot.x + cos_n * needle_len, pivot.y + sin_n * needle_len);
 
-    // Subtle needle shadow on warm ivory face
     clipped_painter.line_segment(
         [
             Pos2::new(pivot.x + 2.0, pivot.y + 1.5),
@@ -1485,27 +1581,20 @@ fn draw_vintage_vu_meter(
         ],
         stroke(2.0, Color32::from_rgba_unmultiplied(30, 22, 12, 48)),
     );
-    // Crisp black needle
     clipped_painter.line_segment([pivot, needle_tip], stroke(1.9, Color32::from_rgb(16, 15, 14)));
 
-    // Bottom dark semicircular needle hub cover
     clipped_painter.circle_filled(
         Pos2::new(face_rect.center().x, face_rect.max.y + 4.0),
         14.0,
         Color32::from_rgb(16, 17, 19),
     );
 
-    // Subtle glossy glass reflection along upper face
     clipped_painter.rect_filled(
-        Rect::from_min_max(
-            face_rect.min,
-            Pos2::new(face_rect.max.x, face_rect.min.y + 18.0),
-        ),
+        Rect::from_min_max(face_rect.min, Pos2::new(face_rect.max.x, face_rect.min.y + 16.0)),
         CornerRadius::same(0),
         Color32::from_rgba_unmultiplied(255, 255, 255, 18),
     );
 
-    // Crisp dark inner border around ivory face
     painter.rect_stroke(
         face_rect,
         CornerRadius::same(4),
@@ -1532,7 +1621,8 @@ fn draw_vintage_vu_meter(
     let seg_count = 16_usize;
     let seg_gap = 2.0_f32;
     let seg_w = ((bar_x1 - bar_x0) - seg_gap * ((seg_count - 1) as f32)) / (seg_count as f32);
-    let active_segs = ((cfr_db.clamp(0.0, 12.0) / 12.0) * (seg_count as f32)).round() as usize;
+    let clamped_cfr = cfr_db.clamp(0.0, 12.0);
+    let active_segs = ((clamped_cfr / 12.0) * (seg_count as f32)).round() as usize;
 
     for i in 0..seg_count {
         let sx = bar_x0 + (i as f32) * (seg_w + seg_gap);
@@ -1553,10 +1643,13 @@ fn draw_vintage_vu_meter(
         painter.rect_filled(seg_rect, CornerRadius::same(1), seg_col);
     }
 
+    // Reuse pre-allocated String buffer for CFR readout (zero heap alloc per frame)
+    anim_state.cfr_text_buf.clear();
+    let _ = write!(&mut anim_state.cfr_text_buf, "{clamped_cfr:.1} dB");
     painter.text(
         Pos2::new(strip_rect.max.x, strip_rect.center().y),
         Align2::RIGHT_CENTER,
-        format!("{:.1} dB", cfr_db.clamp(0.0, 12.0)),
+        &anim_state.cfr_text_buf,
         FontId::monospace(8.8),
         if cfr_db > 6.0 {
             PUNISH_CORE
@@ -1572,20 +1665,17 @@ fn draw_vintage_vu_meter(
 fn draw_style_button(
     ui: &mut egui::Ui,
     rect: Rect,
-    circuit: CircuitType,
-    short_badge: &str,
-    name: &str,
+    meta: &StyleButtonMeta,
     mid_param: &EnumParam<CircuitType>,
     side_param: &EnumParam<CircuitType>,
     setter: &ParamSetter,
     ms_active: bool,
 ) {
-    let mid_selected = mid_param.value() == circuit;
-    let side_selected = side_param.value() == circuit;
+    let mid_selected = mid_param.value() == meta.circuit;
+    let side_selected = side_param.value() == meta.circuit;
 
     let bezel_rect = rect.expand(3.0);
 
-    // Click handling: full button in Stereo; independent Top (Mid) / Bottom (Side) in M/S
     let (hovered_top, hovered_bottom) = if ms_active {
         let top_rect = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.center().y));
         let bot_rect = Rect::from_min_max(Pos2::new(rect.min.x, rect.center().y), rect.max);
@@ -1595,12 +1685,12 @@ fn draw_style_button(
 
         if r_top.clicked() {
             setter.begin_set_parameter(mid_param);
-            setter.set_parameter(mid_param, circuit);
+            setter.set_parameter(mid_param, meta.circuit);
             setter.end_set_parameter(mid_param);
         }
         if r_bot.clicked() {
             setter.begin_set_parameter(side_param);
-            setter.set_parameter(side_param, circuit);
+            setter.set_parameter(side_param, meta.circuit);
             setter.end_set_parameter(side_param);
         }
         (r_top.hovered(), r_bot.hovered())
@@ -1608,7 +1698,7 @@ fn draw_style_button(
         let r = ui.allocate_rect(bezel_rect, Sense::click());
         if r.clicked() {
             setter.begin_set_parameter(mid_param);
-            setter.set_parameter(mid_param, circuit);
+            setter.set_parameter(mid_param, meta.circuit);
             setter.end_set_parameter(mid_param);
         }
         (r.hovered(), r.hovered())
@@ -1616,7 +1706,6 @@ fn draw_style_button(
 
     let painter = ui.painter();
 
-    // Soft backlight bloom on chassis
     if !ms_active && mid_selected {
         painter.rect_filled(
             bezel_rect.expand(4.5),
@@ -1648,7 +1737,6 @@ fn draw_style_button(
         }
     }
 
-    // Dark recessed square button bezel
     painter.rect_filled(bezel_rect, CornerRadius::same(4), Color32::from_rgb(9, 10, 12));
     painter.rect_stroke(
         bezel_rect,
@@ -1658,7 +1746,6 @@ fn draw_style_button(
     );
 
     if !ms_active {
-        // Stereo single backlit cap
         if mid_selected {
             painter.rect_filled(rect, CornerRadius::same(3), STYLE_ORANGE_EDGE);
             painter.rect_filled(rect.shrink(3.0), CornerRadius::same(2), STYLE_ORANGE_CORE);
@@ -1686,7 +1773,7 @@ fn draw_style_button(
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            short_badge,
+            meta.short,
             FontId::proportional(13.0),
             if mid_selected {
                 Color32::from_rgb(36, 12, 6)
@@ -1695,11 +1782,9 @@ fn draw_style_button(
             },
         );
     } else {
-        // Asymmetric M/S split cap: Top Half = Mid (#FF4A5A), Bottom Half = Side (#00E5FF)
         let top_rect = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.center().y - 0.8));
         let bot_rect = Rect::from_min_max(Pos2::new(rect.min.x, rect.center().y + 0.8), rect.max);
 
-        // Upper half (Mid)
         if mid_selected {
             painter.rect_filled(top_rect, CornerRadius::same(2), MID_RED_EDGE);
             painter.rect_filled(top_rect.shrink(2.0), CornerRadius::same(1), MID_RED_CORE);
@@ -1712,7 +1797,6 @@ fn draw_style_button(
             painter.rect_filled(top_rect, CornerRadius::same(2), fill);
         }
 
-        // Lower half (Side)
         if side_selected {
             painter.rect_filled(bot_rect, CornerRadius::same(2), SIDE_CYAN_EDGE);
             painter.rect_filled(bot_rect.shrink(2.0), CornerRadius::same(1), SIDE_CYAN_CORE);
@@ -1725,7 +1809,6 @@ fn draw_style_button(
             painter.rect_filled(bot_rect, CornerRadius::same(2), fill);
         }
 
-        // Crisp dark horizontal split seam
         painter.line_segment(
             [
                 Pos2::new(rect.min.x, rect.center().y),
@@ -1734,11 +1817,10 @@ fn draw_style_button(
             stroke(1.4, Color32::from_rgb(12, 13, 15)),
         );
 
-        // Labels inside each split half
         painter.text(
             top_rect.center(),
             Align2::CENTER_CENTER,
-            format!("M·{short_badge}"),
+            meta.mid_label,
             FontId::proportional(8.8),
             if mid_selected {
                 Color32::from_rgb(36, 8, 12)
@@ -1749,7 +1831,7 @@ fn draw_style_button(
         painter.text(
             bot_rect.center(),
             Align2::CENTER_CENTER,
-            format!("S·{short_badge}"),
+            meta.side_label,
             FontId::proportional(8.8),
             if side_selected {
                 Color32::from_rgb(6, 26, 32)
@@ -1759,7 +1841,6 @@ fn draw_style_button(
         );
     }
 
-    // Subtle circuit name underneath button
     let label_col = if mid_selected || (ms_active && side_selected) {
         SILK_WHITE
     } else {
@@ -1768,55 +1849,35 @@ fn draw_style_button(
     painter.text(
         Pos2::new(rect.center().x, bezel_rect.max.y + 9.0),
         Align2::CENTER_CENTER,
-        name,
+        meta.name,
         FontId::proportional(8.5),
         label_col,
     );
 }
 
-fn draw_arc_line(
-    painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
-    start_angle: f32,
-    end_angle: f32,
-    arc_stroke: Stroke,
-    segments: usize,
-) {
-    let segs = segments.max(4);
-    let mut pts = Vec::with_capacity(segs + 1);
-    for i in 0..=segs {
-        let t = i as f32 / segs as f32;
-        let a = start_angle + t * (end_angle - start_angle);
-        pts.push(Pos2::new(center.x + a.cos() * radius, center.y + a.sin() * radius));
-    }
-    painter.add(Shape::line(pts, arc_stroke));
-}
-
 fn draw_value_tooltip(painter: &egui::Painter, anchor: Pos2, text: &str, bounds: Rect) {
-    let w = (text.len() as f32 * 6.8 + 18.0).max(74.0);
+    let galley = painter.layout_no_wrap(text.to_owned(), FontId::monospace(10.0), SILK_WHITE);
+    let w = (galley.size().x + 16.0).max(74.0);
     let h = 20.0;
     let cx = anchor.x.clamp(bounds.min.x + w * 0.5 + 8.0, bounds.max.x - w * 0.5 - 8.0);
-    let cy = anchor.y.clamp(bounds.min.y + h * 0.5 + 8.0, bounds.max.y - h * 0.5 - 8.0);
+    let cy = anchor.y.clamp(bounds.min.y + h * 0.5 + 6.0, bounds.max.y - h * 0.5 - 6.0);
     let rect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(w, h));
 
     painter.rect_filled(
         rect.expand(1.5),
         CornerRadius::same(5),
-        Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 145),
     );
     painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(14, 16, 19));
     painter.rect_stroke(
         rect,
         CornerRadius::same(4),
-        stroke(1.0, Color32::from_rgb(94, 100, 110)),
+        stroke(1.0, Color32::from_rgb(98, 104, 116)),
         StrokeKind::Inside,
     );
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        FontId::monospace(10.0),
-        SILK_WHITE,
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
     );
+    painter.galley(text_pos, galley, SILK_WHITE);
 }

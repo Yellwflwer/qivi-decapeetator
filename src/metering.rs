@@ -7,6 +7,8 @@ pub const METER_FLOOR_DB: f32 = -60.0;
 const ANTI_DENORMAL: f64 = 1.0e-24;
 /// Minimum RMS level (in dBFS) required before computing Crest Factor Reduction.
 const CFR_GATE_DB: f64 = -54.0;
+/// Decimation factor (in samples) for Crest Factor Reduction `log10` computation.
+const CFR_CTRL_DECIMATION: u32 = 32;
 
 #[inline(always)]
 fn flush_denormal(x: f64) -> f64 {
@@ -97,6 +99,7 @@ pub struct MeteringTracker {
     peak_release_coeff: f64,
     rms_coeff: f64,
     cfr_coeff: f64,
+    cfr_countdown: u32,
 }
 
 impl MeteringTracker {
@@ -110,6 +113,7 @@ impl MeteringTracker {
             peak_release_coeff: 0.0,
             rms_coeff: 0.0,
             cfr_coeff: 0.0,
+            cfr_countdown: 0,
         };
         tracker.set_sample_rate(sample_rate);
         tracker
@@ -117,10 +121,10 @@ impl MeteringTracker {
 
     pub fn set_sample_rate(&mut self, sample_rate: f64) {
         let sr = sample_rate.max(1000.0);
-        // Smooth 220 ms peak ballistic decay, 120 ms RMS integration, 90 ms CFR meter smoothing
+        // Smooth 220 ms peak ballistic decay, 120 ms RMS integration, 90 ms decimated CFR smoothing
         self.peak_release_coeff = (-1.0 / (0.220 * sr)).exp();
         self.rms_coeff = (-1.0 / (0.120 * sr)).exp();
-        self.cfr_coeff = (-1.0 / (0.090 * sr)).exp();
+        self.cfr_coeff = (-(CFR_CTRL_DECIMATION as f64) / (0.090 * sr)).exp();
     }
 
     pub fn reset(&mut self) {
@@ -129,6 +133,7 @@ impl MeteringTracker {
         self.out_peak_env = 0.0;
         self.out_power_env = 0.0;
         self.cfr_smoothed_db = 0.0;
+        self.cfr_countdown = 0;
     }
 
     /// Step 1: Capture pre-FX stereo input peak and RMS power.
@@ -168,22 +173,29 @@ impl MeteringTracker {
         self.out_power_env =
             flush_denormal(self.rms_coeff * self.out_power_env + (1.0 - self.rms_coeff) * sq);
 
-        let in_rms_db = linear_to_db_clamped(self.in_power_env.sqrt());
-        let out_rms_db = linear_to_db_clamped(self.out_power_env.sqrt());
+        // Decimate CFR log10 computation to every 32 samples (~0.67 ms at 48 kHz)
+        // to eliminate 97% of per-sample sqrt/log10 overhead on the audio thread.
+        if self.cfr_countdown == 0 {
+            self.cfr_countdown = CFR_CTRL_DECIMATION - 1;
+            let in_rms_db = linear_to_db_clamped(self.in_power_env.sqrt());
+            let out_rms_db = linear_to_db_clamped(self.out_power_env.sqrt());
 
-        let target_cfr = if in_rms_db > CFR_GATE_DB && out_rms_db > CFR_GATE_DB {
-            let in_peak_db = linear_to_db_clamped(self.in_peak_env);
-            let out_peak_db = linear_to_db_clamped(self.out_peak_env);
-            let crest_in = (in_peak_db - in_rms_db).max(0.0);
-            let crest_out = (out_peak_db - out_rms_db).max(0.0);
-            (crest_in - crest_out).clamp(-6.0, 18.0)
+            let target_cfr = if in_rms_db > CFR_GATE_DB && out_rms_db > CFR_GATE_DB {
+                let in_peak_db = linear_to_db_clamped(self.in_peak_env);
+                let out_peak_db = linear_to_db_clamped(self.out_peak_env);
+                let crest_in = (in_peak_db - in_rms_db).max(0.0);
+                let crest_out = (out_peak_db - out_rms_db).max(0.0);
+                (crest_in - crest_out).clamp(-6.0, 18.0)
+            } else {
+                0.0
+            };
+
+            self.cfr_smoothed_db = flush_denormal(
+                self.cfr_coeff * self.cfr_smoothed_db + (1.0 - self.cfr_coeff) * target_cfr,
+            );
         } else {
-            0.0
-        };
-
-        self.cfr_smoothed_db = flush_denormal(
-            self.cfr_coeff * self.cfr_smoothed_db + (1.0 - self.cfr_coeff) * target_cfr,
-        );
+            self.cfr_countdown -= 1;
+        }
     }
 
     /// Step 10: Capture post-FX mono output peak, RMS power, and update Crest Factor Reduction.

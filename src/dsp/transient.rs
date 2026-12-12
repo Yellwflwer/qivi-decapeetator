@@ -1,5 +1,9 @@
+use std::f64::consts::LN_10;
+
 /// Anti-denormal offset to prevent CPU spikes on silence/decay tails.
 const ANTI_DENORMAL: f64 = 1.0e-24;
+/// Conversion factor for `10^(db / 20) = exp(db * LN_10 / 20)`.
+const DB_TO_GAIN_LN: f64 = LN_10 * 0.05;
 
 /// Flushes sub-normal values to zero.
 #[inline(always)]
@@ -115,8 +119,8 @@ pub fn compute_split_drive_gains(total_drive_db: f64, punch_body_balance: f64) -
     let body_db = (total_drive_db * body_factor).clamp(0.0, 54.0);
 
     (
-        10.0_f64.powf(transient_db * 0.05),
-        10.0_f64.powf(body_db * 0.05),
+        (transient_db * DB_TO_GAIN_LN).exp(),
+        (body_db * DB_TO_GAIN_LN).exp(),
     )
 }
 

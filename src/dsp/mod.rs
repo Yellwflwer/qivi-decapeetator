@@ -5,7 +5,7 @@ pub mod transient;
 
 use circuits::{AdaaWaveshaper, CircuitType};
 use filters::{OnePoleFilter, SilkFilter, SvfFilter};
-use transient::{compute_split_drive_gains, TransientBodySplitter};
+use transient::TransientBodySplitter;
 
 /// Per-channel DSP processing chain supporting stereo and M/S split orchestration.
 ///
@@ -96,19 +96,22 @@ impl ChannelProcessor {
 
     /// Steps 4, 5, 6: Transient/Body Split, ADAA Saturation Core (with Tape roll-off & DC blocker),
     /// and Smart De-Harsh (`Silk`) dynamic peaking filter.
+    ///
+    /// Receives precomputed `(transient_gain, body_gain)` so split drive `exp()` math is hoisted
+    /// once per frame (shared across stereo L/R or M/S) and skipped when parameters are steady.
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     pub fn process_saturation_core(
         &mut self,
         shaped: f64,
         circuit: CircuitType,
         total_drive_db: f64,
-        punch_body_balance: f64,
+        transient_gain: f64,
+        body_gain: f64,
         silk_amount: f64,
     ) -> f64 {
-        // 4. Transient / Body Split & Punch/Body drive scaling
+        // 4. Transient / Body Split
         let split = self.transient_splitter.process(shaped);
-        let (transient_gain, body_gain) =
-            compute_split_drive_gains(total_drive_db, punch_body_balance);
 
         // 5. ADAA Saturation Core (independent Transient & Body paths)
         let sat_transient = self

@@ -7,6 +7,7 @@ use dsp::routing::{
     compute_output_sample, decode_ms, encode_ms, sanitize_input, sanitize_output,
     PerceptualAutoGain,
 };
+use dsp::transient::compute_split_drive_gains;
 use dsp::ChannelProcessor;
 use metering::{MeteringBridge, MeteringTracker};
 use nih_plug::prelude::*;
@@ -38,6 +39,13 @@ pub struct QiviDecaPeetator {
     /// Smoothed True Delta audition blend (0.0 when off, 1.0 when on).
     delta_smoother: Smoother<f32>,
     last_delta_state: bool,
+    /// Cached per-frame gain conversions to skip redundant `exp`/`powf` when smoothers settle.
+    cached_drive_db: f64,
+    cached_punch_body: f64,
+    cached_transient_gain: f64,
+    cached_body_gain: f64,
+    cached_output_trim_db: f32,
+    cached_output_gain: f64,
 }
 
 #[derive(Params)]
@@ -103,6 +111,12 @@ impl Default for QiviDecaPeetator {
             last_auto_gain_state: false,
             delta_smoother: Smoother::new(SmoothingStyle::Linear(10.0)),
             last_delta_state: false,
+            cached_drive_db: f64::NAN,
+            cached_punch_body: f64::NAN,
+            cached_transient_gain: 1.0,
+            cached_body_gain: 1.0,
+            cached_output_trim_db: f32::NAN,
+            cached_output_gain: 1.0,
         }
     }
 }
@@ -386,13 +400,31 @@ impl Plugin for QiviDecaPeetator {
                 let total_drive_db = (drive_db + punish_db) as f64;
 
                 let punch_body_balance = self.params.punch_body.smoothed.next() as f64;
+                if (total_drive_db - self.cached_drive_db).abs() > 1.0e-6
+                    || (punch_body_balance - self.cached_punch_body).abs() > 1.0e-6
+                {
+                    self.cached_drive_db = total_drive_db;
+                    self.cached_punch_body = punch_body_balance;
+                    let (t_gain, b_gain) =
+                        compute_split_drive_gains(total_drive_db, punch_body_balance);
+                    self.cached_transient_gain = t_gain;
+                    self.cached_body_gain = b_gain;
+                }
+                let transient_gain = self.cached_transient_gain;
+                let body_gain = self.cached_body_gain;
+
                 let silk_amount = self.silk_smoother.next() as f64;
                 let auto_gain_amount = self.auto_gain_smoother.next() as f64;
                 let delta_amount = self.delta_smoother.next() as f64;
                 let hpf_hz = self.params.high_pass_hz.smoothed.next();
                 let lpf_hz = self.params.low_pass_hz.smoothed.next();
-                let output_gain =
-                    util::db_to_gain(self.params.output_trim_db.smoothed.next()) as f64;
+
+                let output_trim_db = self.params.output_trim_db.smoothed.next();
+                if (output_trim_db - self.cached_output_trim_db).abs() > 1.0e-5 {
+                    self.cached_output_trim_db = output_trim_db;
+                    self.cached_output_gain = util::db_to_gain(output_trim_db) as f64;
+                }
+                let output_gain = self.cached_output_gain;
                 let mix = self.params.mix.smoothed.next() as f64;
 
                 // 1. Input Capture & Metering (guarded against upstream NaN/Inf)
@@ -416,14 +448,16 @@ impl Plugin for QiviDecaPeetator {
                     core_in_0,
                     circuit_0,
                     total_drive_db,
-                    punch_body_balance,
+                    transient_gain,
+                    body_gain,
                     silk_amount,
                 );
                 let core_out_1 = ch1.process_saturation_core(
                     core_in_1,
                     circuit_1,
                     total_drive_db,
-                    punch_body_balance,
+                    transient_gain,
+                    body_gain,
                     silk_amount,
                 );
 
@@ -441,6 +475,7 @@ impl Plugin for QiviDecaPeetator {
                     wet_l_raw,
                     wet_r_raw,
                     auto_gain_amount,
+                    delta_amount > 1.0e-5,
                 );
                 let wet_l = wet_l_raw * ag.applied_gain;
                 let wet_r = wet_r_raw * ag.applied_gain;
@@ -482,13 +517,31 @@ impl Plugin for QiviDecaPeetator {
                 let total_drive_db = (drive_db + punish_db) as f64;
 
                 let punch_body_balance = self.params.punch_body.smoothed.next() as f64;
+                if (total_drive_db - self.cached_drive_db).abs() > 1.0e-6
+                    || (punch_body_balance - self.cached_punch_body).abs() > 1.0e-6
+                {
+                    self.cached_drive_db = total_drive_db;
+                    self.cached_punch_body = punch_body_balance;
+                    let (t_gain, b_gain) =
+                        compute_split_drive_gains(total_drive_db, punch_body_balance);
+                    self.cached_transient_gain = t_gain;
+                    self.cached_body_gain = b_gain;
+                }
+                let transient_gain = self.cached_transient_gain;
+                let body_gain = self.cached_body_gain;
+
                 let silk_amount = self.silk_smoother.next() as f64;
                 let auto_gain_amount = self.auto_gain_smoother.next() as f64;
                 let delta_amount = self.delta_smoother.next() as f64;
                 let hpf_hz = self.params.high_pass_hz.smoothed.next();
                 let lpf_hz = self.params.low_pass_hz.smoothed.next();
-                let output_gain =
-                    util::db_to_gain(self.params.output_trim_db.smoothed.next()) as f64;
+
+                let output_trim_db = self.params.output_trim_db.smoothed.next();
+                if (output_trim_db - self.cached_output_trim_db).abs() > 1.0e-5 {
+                    self.cached_output_trim_db = output_trim_db;
+                    self.cached_output_gain = util::db_to_gain(output_trim_db) as f64;
+                }
+                let output_gain = self.cached_output_gain;
                 let mix = self.params.mix.smoothed.next() as f64;
 
                 // 1. Input Capture & Metering (guarded against upstream NaN/Inf)
@@ -503,12 +556,18 @@ impl Plugin for QiviDecaPeetator {
                     shaped,
                     circuit,
                     total_drive_db,
-                    punch_body_balance,
+                    transient_gain,
+                    body_gain,
                     silk_amount,
                 );
 
                 // 8. Perceptual Auto-Gain
-                let ag = self.auto_gain.process_mono(dry, wet_raw, auto_gain_amount);
+                let ag = self.auto_gain.process_mono(
+                    dry,
+                    wet_raw,
+                    auto_gain_amount,
+                    delta_amount > 1.0e-5,
+                );
                 let wet = wet_raw * ag.applied_gain;
 
                 // 9. Output Stage (Delta vs. Mix + Output Trim)
@@ -615,12 +674,21 @@ mod tests {
 
                 // Extreme Drive (36 dB) + Punish (+18 dB) = 54 dB, Silk ON, Punch/Body swept
                 let balance = -1.0 + 2.0 * (sample_i as f64 / 4096.0);
-                let m_out = ch0.process_saturation_core(m_in, mid_circuit, 54.0, balance, 1.0);
-                let s_out = ch1.process_saturation_core(s_in, side_circuit, 54.0, -balance, 1.0);
+                let (m_tg, m_bg) = compute_split_drive_gains(54.0, balance);
+                let (s_tg, s_bg) = compute_split_drive_gains(54.0, -balance);
+                let m_out = ch0.process_saturation_core(m_in, mid_circuit, 54.0, m_tg, m_bg, 1.0);
+                let s_out = ch1.process_saturation_core(s_in, side_circuit, 54.0, s_tg, s_bg, 1.0);
                 let (wet_l_raw, wet_r_raw) = decode_ms(m_out, s_out);
 
-                let ag = auto_gain.process_stereo(dry_l, dry_r, wet_l_raw, wet_r_raw, 1.0);
                 let delta_amt = if idx % 2 == 0 { 0.0 } else { 1.0 };
+                let ag = auto_gain.process_stereo(
+                    dry_l,
+                    dry_r,
+                    wet_l_raw,
+                    wet_r_raw,
+                    1.0,
+                    delta_amt > 1.0e-5,
+                );
                 let out_l = compute_output_sample(
                     dry_l,
                     wet_l_raw * ag.applied_gain,
